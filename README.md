@@ -20,35 +20,41 @@ The plan is in the proposal doc
 
 ## Project structure
 
-Folders marked _(planned)_ are created when their first code lands.
+Items marked _(planned)_ don't exist yet.
 
 ```
 CS-184A-FINAL/
 ├── README.md                 # this file
 ├── DATA_GUIDE.md             # what every data file is, and which ones we use
 ├── data_inventory.csv        # one row per data file: counts, purpose, used or not
+├── requirements.txt          # Python 3.11/3.12 dependencies
+├── project.ipynb             # demo notebook (runs in < 1 min)
 ├── .gitignore                # keeps all subject data out of Git
-├── requirements.txt          # (planned) Python 3.11/3.12 dependencies
 │
-├── COBRE data/               # raw clinical CSVs           ┐
-├── COBRE MR/                 # raw MRI zips (~127 GB)      │ local only, git-ignored,
-├── BrainGluSchi data/        # raw clinical CSVs           │ covered by the COINS DUA
-├── BrainGluSchi MR/          # raw MRI zips (~58 GB)       ┘
+├── data/                     # ALL data; git-ignored; raw parts covered by the COINS DUA
+│   ├── cobre_clinical/       #   raw clinical CSVs (COBRE)
+│   ├── cobre_mri/            #   raw MRI zips (~127 GB)
+│   ├── braingluschi_clinical/#   raw clinical CSVs (BrainGluSchi)
+│   ├── braingluschi_mri/     #   raw MRI zips (~58 GB)
+│   ├── features/             #   derived: cognition*.csv, people.csv, structure.csv, connectivity/
+│   └── private/              #   derived: splits, per-person predictions, audit records
 │
-├── data/                     # (planned) git-ignored; shared via private Drive
-│   ├── interim/              #   extracted NIfTI scans (T1, resting fMRI)
-│   └── features/             #   labels.csv, cognition.csv, structure.csv, connectivity/
+├── configs/
+│   ├── config.yaml               # main evaluation config (imaging comparisons)
+│   ├── cognition_baseline.yaml   # cognition-only run (works before MRI features exist)
+│   └── whitelisted-features.csv  # the 52 approved cognitive-test columns
 │
-├── src/                      # (planned) all reusable code
-│   ├── data/                 #   load clinical CSVs, build labels, make CV splits
-│   ├── preprocessing/        #   T1 (FastSurfer), resting fMRI (nilearn), site harmonization (ComBat)
-│   ├── models/               #   baselines, FT-Transformer, Brain Network Transformer, fusion
-│   └── evaluation/           #   CV runner, bootstrap CIs, permutation tests, confound checks
+├── src/
+│   ├── check_env.py              # verifies the Python environment and GPU
+│   ├── preprocessing/
+│   │   ├── cognition.py          # cognitive tests -> data/features/cognition*.csv
+│   │   ├── people.py             # links the 108 people who have two IDs -> people.csv
+│   │   ├── structural_mri.py     # T1: dcm2niix -> FastSurfer -> regional features (untested)
+│   │   └── functional_mri.py     # resting fMRI -> connectivity (planned)
+│   └── evaluation/
+│       └── evaluation.py         # nested CV, bootstrap, permutation tests, cross-study, confounds
 │
-├── configs/                  # (planned) one YAML file per experiment
-├── notebooks/                # (planned) exploration only; nothing others depend on
-├── results/                  # (planned) committed: metric tables and figures, no subject IDs
-└── reports/                  # (planned) proposal and final report
+└── results/                  # aggregate results only (no subject IDs)
 ```
 
 ## Data
@@ -87,7 +93,15 @@ raw zips ──► extract (T1 + rest only) ──► preprocess ──► featu
                                            ComBat harmonize      connectivity   Stage 3: multimodal Transformer
 ```
 
-The run commands for each step will be added as the code is written.
+Run from the repo root with `.venv` active:
+
+```bash
+python -m src.preprocessing.cognition       # cognitive-test tables -> data/features/
+python -m src.preprocessing.people          # one person per real person -> data/features/people.csv
+python -m src.evaluation.evaluation --config configs/cognition_baseline.yaml   # -> results/cognition_baseline/
+```
+
+**108 people have two Anonymized IDs**, one per study. `people.py` links them, and `evaluation.py` re-keys every feature table so each person counts once. Skipping this leaks test people into training (see `DATA_GUIDE.md`).
 
 ## Conventions
 

@@ -1,16 +1,13 @@
-# Raw data covered by the COINS data use agreement - never commit
-cobre_clinical/
-cobre_mri/
-braingluschi_clinical/
-braingluschi_mri/
+# All data lives under data/: raw COINS data (covered by the data use agreement)
+# plus derived features, splits and predictions. Never commit any of it.
+data/
 www.nitrc.org/
 
-# Medical imaging and extracted/derived data
+# Medical imaging files anywhere else in the repo
 *.zip
 *.dcm
 *.nii
 *.nii.gz
-data/
 derivatives/
 
 # Python
