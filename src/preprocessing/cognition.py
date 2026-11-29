@@ -119,6 +119,9 @@ UNRESOLVED_CODES = (8888,)
 
 EXPECTED_N_FEATURES = 52
 
+# Committed list of the 52 approved feature names (no subject data).
+DEFAULT_WHITELIST = Path("configs/whitelisted-features.csv")
+
 TEST_GROUP_PREFIXES = (
     ("WTAR", "WTAR_"),
     ("TMT_A", "TMT_A_"),
@@ -291,7 +294,7 @@ def load_approved_features(path: Path) -> list[str]:
     Parameters
     ----------
     path
-        Path to the whitelist CSV, e.g. data/whitelisted-features.csv.
+        Path to the whitelist CSV, e.g. configs/whitelisted-features.csv.
 
     Returns
     -------
@@ -1120,7 +1123,7 @@ def build_cognition_table(
     out_dir
         Output directory for exported cognition files.
     approved_features_path
-        Optional whitelist CSV path. Defaults to data_dir/whitelisted-features.csv.
+        Optional whitelist CSV path. Defaults to configs/whitelisted-features.csv.
     manifest_path
         Optional shared manifest path.
 
@@ -1135,7 +1138,7 @@ def build_cognition_table(
     table. Imputation and scaling must be fitted inside each training fold.
     """
     if approved_features_path is None:
-        approved_features_path = data_dir / "whitelisted-features.csv"
+        approved_features_path = DEFAULT_WHITELIST
 
     feature_cols = load_approved_features(approved_features_path)
     cobre, bgs = load_raw_cognition(data_dir)
@@ -1366,7 +1369,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--features",
         type=Path,
         default=None,
-        help="Optional whitelist CSV. Defaults to DATA_DIR/whitelisted-features.csv.",
+        help=f"Optional whitelist CSV. Defaults to {DEFAULT_WHITELIST}.",
     )
     parser.add_argument(
         "--manifest",
