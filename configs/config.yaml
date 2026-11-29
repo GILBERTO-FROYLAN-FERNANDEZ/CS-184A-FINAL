@@ -1,4 +1,5 @@
 # Evaluation configuration for src/evaluation/evaluation.py
+# Run from the repo root:  python -m src.evaluation.evaluation --config configs/config.yaml
 #
 # Tags:
 #   FIXED     taken from the project plan
@@ -12,12 +13,20 @@
 # (build_subject_table) from the raw demographics/enrollment files below plus
 # membership in the feature tables. Import that one function everywhere so
 # cohort rules cannot drift between modules.
+# Paths are relative to the repo root (run from there). All data, raw and derived,
+# lives under data/ (git-ignored), as in README.md / DATA_GUIDE.md.
 subjects:
   demographics:                # raw clinical files: label source and age/sex confounds
     COBRE: data/cobre_clinical/1139_Demographics_20261123.csv
     BrainGluSchi: data/braingluschi_clinical/2079_Demographics_20261123.csv
   enrollment_summary: data/cobre_clinical/enrollment_summary.csv
   canonical_study: enrollment_summary    # TODO confirm; fallback is cognition_study.csv
+  # enrollment_summary.csv comes from the COBRE export, so 146 BrainGluSchi-only IDs
+  # are absent from it. For those, use the one demographics file that lists the ID.
+  missing_enrollment: demographics_source
+  # 108 people have two Anonymized IDs (one per study). people.csv maps every ID to
+  # one primary ID; all feature tables are re-keyed to it (src/preprocessing/people.py).
+  people: data/features/people.csv
   label_map:                   # FIXED, from the Data Guide
     control: [Control, Old Control, Young Control]
     schizophrenia: [Schizophrenia, Chronic Sz, Early Sz]
@@ -34,7 +43,7 @@ features:                      # produced by the preprocessing modules
 cognition_study: data/features/cognition_study.csv          # source file per person
 cognition_features: data/features/cognition_features.csv    # feature names used in this run
 cognition_missingness: data/features/cognition_missingness.csv   # aggregate QC report only
-cognition_whitelist: data/whitelisted-features.csv   # exists; the 52 approved cognition features (also read by cognition.py)
+cognition_whitelist: configs/whitelisted-features.csv   # committed; the 52 approved cognition features (also read by cognition.py)
 cognition_indicators: data/features/cognition_indicators.csv   # sentinel flags (confound check only)
 
 confounds:                     # TODO: confirm file names and who produces them

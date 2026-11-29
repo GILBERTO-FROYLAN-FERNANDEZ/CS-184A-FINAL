@@ -270,21 +270,75 @@ def _load_cognition_whitelist(config: Config) -> list[str]:
     return names.tolist()
 
 
+def required_modalities(config: Config) -> list[str]:
+    """Modalities used by at least one configured comparison (only these are loaded)."""
+    used = set()
+    for comparison in config["comparisons"]:
+        used |= set(comparison["modalities"])
+    unknown = used - set(MODALITIES)
+    if unknown:
+        raise ValueError(f"Unknown modalities in comparisons: {sorted(unknown)}")
+    return [m for m in MODALITIES if m in used]
+
+
+def load_primary_ids(config: Config) -> dict[str, str]:
+    """Map every Anonymized ID to its person's primary ID (src/preprocessing/people.py).
+
+    108 people have two Anonymized IDs, one per study. Without this mapping one
+    person can appear in both training and test data.
+    """
+    path = config["subjects"].get("people")
+    if not path:
+        raise ValueError(
+            "subjects.people is required: run `python -m src.preprocessing.people` "
+            "so people with two IDs are evaluated as one person"
+        )
+    people = _unique(_read_csv(path), "people")
+    primary = people["primary_id"].astype("string").str.strip()
+    if not primary.str.fullmatch(ID_REGEX.pattern).fillna(False).all():
+        raise ValueError("people.csv: invalid primary_id values")
+    return dict(zip(people[ID], primary))
+
+
+def rekey_to_primary(
+    table: pd.DataFrame, primary: dict[str, str], source: str
+) -> pd.DataFrame:
+    """Replace each ID by its primary ID, keeping one row per person.
+
+    If both of a person's IDs have a row, the primary ID's own row is kept.
+    """
+    out = table.copy()
+    original = out[ID]
+    out[ID] = original.map(lambda x: primary.get(x, x)).astype("string")
+    out["_own"] = out[ID].eq(original)
+    out = out.sort_values("_own", ascending=False, kind="stable")
+    dropped = int(out[ID].duplicated().sum())
+    out = out.drop_duplicates(ID).drop(columns="_own").sort_index()
+    if dropped:
+        log.info("%s: dropped %d second-ID copies of people with two IDs", source, dropped)
+    return out
+
+
 def load_feature_tables(config: Config) -> dict[str, pd.DataFrame]:
     """Load ID-keyed numeric tables; require a documented connectivity export.
 
     A connectivity directory is supported only when it contains one
     connectivity.csv with one row per person. This function cannot infer how
     to flatten arbitrary matrices or select MRI sessions.
+
+    Only modalities used by a configured comparison are loaded. Every table is
+    re-keyed to primary IDs so each person appears once.
     """
     tables: dict[str, pd.DataFrame] = {}
     paths = config["features"]
+    primary = load_primary_ids(config)
 
-    for modality in MODALITIES:
+    for modality in required_modalities(config):
         path = Path(paths[modality])
         if path.is_dir():
             path = path / "connectivity.csv"
         table = _unique(_read_csv(path), str(path))
+        table = _unique(rekey_to_primary(table, primary, modality), str(path))
 
         metadata = [c for c in ("study", "session", "scan_id") if c in table]
         feature_columns = [c for c in table if c != ID and c not in metadata]
@@ -494,8 +548,8 @@ def build_subject_table(
     # MRI provenance is optional metadata, never an input feature.
     imaging: dict[str, set[str]] = {}
     for modality in ("structure", "connectivity"):
-        table = tables[modality]
-        if "study" in table:
+        table = tables.get(modality)
+        if table is not None and "study" in table:
             if not table["study"].isin(STUDIES).all():
                 raise ValueError(f"{modality}: invalid study provenance")
             for person, study in zip(table[ID], table["study"]):
@@ -509,11 +563,28 @@ def build_subject_table(
         availability, on=ID, how="left", validate="one_to_one"
     )
     for modality in MODALITIES:
-        people[f"has_{modality}"] = (
-            people[f"has_{modality}"].fillna(False).astype(bool)
-        )
+        column = f"has_{modality}"
+        if column not in people:  # modality not loaded for this configuration
+            people[column] = False
+        people[column] = people[column].fillna(False).astype(bool)
 
     people["study"] = people[ID].map(study)
+
+    # enrollment_summary.csv comes from the COBRE export, so BrainGluSchi-only
+    # IDs are absent from it. Optionally take the study from the single
+    # demographics file that lists the ID.
+    unresolved = people["study"].isna()
+    if unresolved.any() and (
+        config["subjects"].get("missing_enrollment") == "demographics_source"
+    ):
+        sources = diagnoses.groupby(ID)["demographic_source"].agg(
+            lambda s: s.iloc[0] if s.nunique() == 1 else None
+        )
+        people.loc[unresolved, "study"] = people.loc[unresolved, ID].map(sources)
+        log.info(
+            "Study taken from demographics source for %d IDs absent from enrollment",
+            int(people.loc[unresolved, "study"].notna().sum()),
+        )
     if people["study"].isna().any():
         raise ValueError(
             "Demographic IDs absent from enrollment or lacking canonical study"
@@ -543,6 +614,15 @@ def build_subject_table(
     )
     people["label"] = people["label"].astype("Int64")
     people["early"] = people["early"].fillna(False).astype(bool)
+
+    # A person with two IDs can be "Schizophrenia" in COBRE but "Early Sz" in
+    # BrainGluSchi. Keep the early-illness flag on the primary ID.
+    primary = load_primary_ids(config)
+    early_people = {
+        primary.get(person, person)
+        for person in diagnoses.loc[diagnoses["early"], ID]
+    }
+    people["early"] |= people[ID].isin(early_people)
 
     motion_path = Path(config.get("confounds", {}).get("motion", ""))
     if motion_path.is_file():
@@ -783,10 +863,10 @@ def restrict_split_to_cohort(
             joined["seed"].eq(seed) & joined["fold"].ne(fold)
         ]
         _needs_both_classes(train, f"Restricted train seed={seed} fold={fold}")
-    expected = set(splits["seed"]) * len(cohort)
+    expected = splits["seed"].nunique() * len(cohort)
     if len(restricted) != expected:
         raise ValueError("Restricted split is incomplete")
-    return restricted.drop(columns=["label", "study"])
+    return restricted  # columns: ID, seed, fold (labels/study stay on the cohort)
 
 
 def hash_splits(splits: Splits) -> str:
@@ -1062,10 +1142,15 @@ def validate_prediction_provenance(
     observed = predictions[
         [ID, "seed", "fold", "label", "study"]
     ].copy()
-    for column in ("seed", "fold", "label"):
-        observed[column] = pd.to_numeric(
-            observed[column], errors="raise"
-        ).astype(int)
+    # Normalize dtypes on both sides (the cohort's label is nullable Int64,
+    # predictions use plain int); DataFrame.equals compares dtypes too.
+    for frame in (observed, expected):
+        for column in ("seed", "fold", "label"):
+            frame[column] = pd.to_numeric(
+                frame[column], errors="raise"
+            ).astype(int)
+        for column in (ID, "study"):
+            frame[column] = frame[column].astype(str)
     if (
         len(predictions) != len(expected)
         or not observed.sort_values([ID, "seed"]).reset_index(
