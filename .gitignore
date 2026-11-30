@@ -26,3 +26,6 @@ runs/
 Thumbs.db
 .vscode/
 .idea/
+
+# The fast surfer license
+license.txt
