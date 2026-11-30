@@ -1,0 +1,122 @@
+# Resting fMRI only, all 19,900 Schaefer-200 edges (vs the 28 network averages in
+# fmri_baseline.yaml). Same seeds and folds, so AUCs are directly comparable.
+# Run:  python -m src.evaluation.evaluation --config configs/fmri_edges.yaml
+
+subjects:
+  demographics:
+    COBRE: data/cobre_clinical/1139_Demographics_20261123.csv
+    BrainGluSchi: data/braingluschi_clinical/2079_Demographics_20261123.csv
+  enrollment_summary: data/cobre_clinical/enrollment_summary.csv
+  canonical_study: enrollment_summary
+  missing_enrollment: demographics_source
+  people: data/features/people.csv
+  label_map:
+    control:
+    - Control
+    - Old Control
+    - Young Control
+    schizophrenia:
+    - Schizophrenia
+    - Chronic Sz
+    - Early Sz
+  exclude_subject_types:
+  - Bipolar
+  - Schizoaffective
+  early_subject_type: Early Sz
+  availability: from_feature_tables
+  qc:
+    fmri_max_mean_fd_mm: 0.5
+features:
+  cognition: data/features/cognition.csv
+  structure: data/features/structure.csv
+  connectivity: data/features/connectivity/connectivity.csv
+cognition_study: data/features/cognition_study.csv
+cognition_features: data/features/cognition_features.csv
+cognition_missingness: data/features/cognition_missingness.csv
+cognition_whitelist: configs/whitelisted-features.csv
+cognition_indicators: data/features/cognition_indicators.csv
+confounds:
+  motion: data/features/motion.csv
+  medication: data/features/medication.csv
+  illness_duration: data/features/illness_duration.csv
+results_dir: results/fmri_edges
+private_dir: data/private/fmri_edges
+# XGBoost on 19,900 features is ~10 s per fit; run the tuning search on
+# 6 cores (same results as n_jobs=1, ~5x faster). 14 ran the machine out of memory:
+# each worker holds its own copy of the 19,900-column table.
+n_jobs: 6
+seeds:
+- 0
+- 1
+- 2
+n_folds: 5
+stratify_by:
+- label
+- study
+metrics:
+  primary: roc_auc
+  secondary:
+  - balanced_accuracy
+  - f1
+threshold:
+  rule: youden_on_training_predictions
+bootstrap:
+  n_resamples: 1000
+  ci_level: 0.95
+  resample_unit: person
+permutation:
+  n_permutations: 10000
+  paired: true
+multiple_comparisons:
+  method: holm
+  family: confirmatory
+shuffled_label_gate:
+  enabled: true
+  n_repeats: 3
+  max_mean_auc: 0.55
+cross_study:
+  directions:
+  - train: COBRE
+    test: BrainGluSchi
+  - train: BrainGluSchi
+    test: COBRE
+early_illness:
+  subject_type: Early Sz
+  early_control_group: BrainGluSchi
+early_control_group: BrainGluSchi
+interpretation:
+  methods:
+  - permutation_importance
+  - shap
+models:
+  logistic_regression:
+    tuning_budget:
+      inner_folds: 5
+      n_trials: 30
+  xgboost:
+    tuning_budget:
+      inner_folds: 5
+      n_trials: 30
+  ft_transformer:
+    tuning_budget:
+      inner_folds: 3
+      n_trials: 15
+  brain_network_transformer:
+    tuning_budget:
+      inner_folds: 3
+      n_trials: 15
+comparisons:
+- name: fmri_edges_lr_vs_xgb
+  confirmatory: false
+  modalities:
+  - connectivity
+  baseline:
+    name: lr_fmri_edges
+    model: logistic_regression
+    modalities:
+    - connectivity
+  candidate:
+    name: xgb_fmri_edges
+    model: xgboost
+    modalities:
+    - connectivity

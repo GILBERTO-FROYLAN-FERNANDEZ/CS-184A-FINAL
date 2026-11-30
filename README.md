@@ -42,6 +42,9 @@ CS-184A-FINAL/
 ├── configs/
 │   ├── config.yaml               # main evaluation config (imaging comparisons)
 │   ├── cognition_baseline.yaml   # cognition-only run (works before MRI features exist)
+│   ├── fmri_baseline.yaml        # resting-fMRI-only run (28 network-connectivity features)
+│   ├── fmri_edges.yaml           # resting-fMRI-only run (all 19,900 edges; slow, uses n_jobs)
+│   ├── cognition_fmri.yaml       # cognition vs cognition + fMRI (the fMRI project question)
 │   └── whitelisted-features.csv  # the 52 approved cognitive-test columns
 │
 ├── src/
@@ -50,7 +53,7 @@ CS-184A-FINAL/
 │   │   ├── cognition.py          # cognitive tests -> data/features/cognition*.csv
 │   │   ├── people.py             # links the 108 people who have two IDs -> people.csv
 │   │   ├── structural_mri.py     # T1: dcm2niix -> FastSurfer -> regional features (untested)
-│   │   └── functional_mri.py     # resting fMRI -> connectivity (planned)
+│   │   └── functional_mri.py     # resting fMRI -> Schaefer-200 connectivity + motion QC
 │   └── evaluation/
 │       └── evaluation.py         # nested CV, bootstrap, permutation tests, cross-study, confounds
 │
@@ -99,7 +102,21 @@ Run from the repo root with `.venv` active:
 python -m src.preprocessing.cognition       # cognitive-test tables -> data/features/
 python -m src.preprocessing.people          # one person per real person -> data/features/people.csv
 python -m src.evaluation.evaluation --config configs/cognition_baseline.yaml   # -> results/cognition_baseline/
+
+# Resting-state fMRI (about 4 h for all 241 scans on 16 threads; resumable, skips finished subjects)
+python -m src.preprocessing.functional_mri --stage all --jobs 4   # -> data/features/connectivity/, motion.csv
+python -m src.evaluation.evaluation --config configs/fmri_baseline.yaml        # -> results/fmri_baseline/
+python -m src.evaluation.evaluation --config configs/cognition_fmri.yaml       # -> results/cognition_fmri/
+python -m src.evaluation.evaluation --config configs/fmri_edges.yaml           # ~4-5 h -> results/fmri_edges/
 ```
+
+The fMRI pipeline runs natively on Windows (ANTsPy + nilearn, no FSL/Docker):
+1. It converts each resting scan from the zips and drops the first 5 volumes.
+2. It motion-corrects the series and registers it to MNI space.
+3. It extracts the 200 Schaefer regions and cleans the signals (24 motion terms + white-matter/CSF signals, 0.01–0.1 Hz).
+4. It outputs a 200×200 Fisher-z correlation matrix per person.
+
+People with mean head motion (FD) above 0.5 mm are excluded by `evaluation.py`. Check per-scan QC in `data/fmri/qc_summary.csv` and `data/fmri/subjects/<ID>/qc_mni.png`.
 
 **108 people have two Anonymized IDs**, one per study. `people.py` links them, and `evaluation.py` re-keys every feature table so each person counts once. Skipping this leaks test people into training (see `DATA_GUIDE.md`).
 
