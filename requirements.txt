@@ -26,6 +26,7 @@ pydicom>=2.4
 nibabel>=5.2
 nilearn>=0.10.3
 dcm2niix>=1.0.20240202   # DICOM -> NIfTI converter (ships the binary)
+antspyx>=0.6             # motion correction + MNI registration for resting fMRI (native Windows wheels)
 neuroCombat>=0.2.12      # harmonization across the two studies
 
 # Plots and notebooks

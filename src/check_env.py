@@ -10,7 +10,7 @@ import sys
 PACKAGES = [
     "numpy", "pandas", "scipy", "sklearn", "xgboost", "shap", "yaml", "tqdm",
     "torch", "rtdl_revisiting_models", "pydicom", "nibabel", "nilearn",
-    "neuroCombat", "matplotlib",
+    "neuroCombat", "matplotlib", "ants",
 ]
 
 
