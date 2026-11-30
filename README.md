@@ -51,11 +51,20 @@ CS-184A-FINAL/
 │   │   ├── people.py             # links the 108 people who have two IDs -> people.csv
 │   │   ├── structural_mri.py     # T1: dcm2niix -> FastSurfer -> regional features (untested)
 │   │   └── functional_mri.py     # resting fMRI -> connectivity (planned)
-│   └── evaluation/
-│       └── evaluation.py         # nested CV, bootstrap, permutation tests, cross-study, confounds
+│   ├── evaluation/
+│   │   └── evaluation.py         # nested CV, bootstrap, permutation tests, cross-study, confounds
+│   └── models/
+│       └── model.py              # per-type model initializers and late fusion
 │
 └── results/                  # aggregate results only (no subject IDs)
 ```
+
+`src/models/model.py` contains model initializers only. Logistic regression and
+XGBoost can be configured independently for cognition, structure, and
+connectivity; FT-Transformers handle cognition and structure; the Brain
+Network Transformer handles connectivity. `LateFusion` averages positive-class
+probabilities supplied by the per-type models. Network training is not
+implemented in this module yet.
 
 ## Data
 
