@@ -107,7 +107,7 @@ python -m src.evaluation.evaluation --config configs/cognition_baseline.yaml   #
 python -m src.preprocessing.functional_mri --stage all --jobs 4   # -> data/features/connectivity/, motion.csv
 python -m src.evaluation.evaluation --config configs/fmri_baseline.yaml        # -> results/fmri_baseline/
 python -m src.evaluation.evaluation --config configs/cognition_fmri.yaml       # -> results/cognition_fmri/
-python -m src.evaluation.evaluation --config configs/fmri_edges.yaml           # ~4-5 h -> results/fmri_edges/
+python -m src.evaluation.evaluation --config configs/fmri_edges.yaml           # ~3 h -> results/fmri_edges/
 ```
 
 The fMRI pipeline runs natively on Windows (ANTsPy + nilearn, no FSL/Docker):

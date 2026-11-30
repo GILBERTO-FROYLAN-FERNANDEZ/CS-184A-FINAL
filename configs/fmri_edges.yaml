@@ -42,9 +42,9 @@ confounds:
 results_dir: results/fmri_edges
 private_dir: data/private/fmri_edges
 # XGBoost on 19,900 features is ~10 s per fit; run the tuning search on
-# 6 cores (same results as n_jobs=1, ~5x faster). 14 ran the machine out of memory:
-# each worker holds its own copy of the 19,900-column table.
-n_jobs: 6
+# 10 cores (same results as n_jobs=1, ~8x faster). 14 ran the machine out of memory:
+# each worker holds its own copy of the 19,900-column table. Lower this if it does again.
+n_jobs: 10
 seeds:
 - 0
 - 1
