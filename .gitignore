@@ -5,6 +5,7 @@ www.nitrc.org/
 
 # Evaluation summaries are generated outputs.
 results/**/evaluation_summary.json
+results/**/*.joblib
 
 # Medical imaging files anywhere else in the repo
 *.zip

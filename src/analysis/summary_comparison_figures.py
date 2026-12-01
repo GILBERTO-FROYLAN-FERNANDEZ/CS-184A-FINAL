@@ -1,0 +1,1019 @@
+"""
+Generate all 30 summary-driven comparison figures from evaluation_summary.json files.
+
+Designed to live in `src/analysis/summary_comparison_figures.py` and be run from
+the repository root via:
+    python -m src.analysis.summary_comparison_figures
+
+Reads summary JSONs across `results/*/evaluation_summary.json` (with automatic
+fallback to `evaluation_summary*.json` in the current directory for standalone
+inspection), writes PNG figures to `results/figures/summary_comparison/`, and
+exports aggregate, ID-free CSV summaries to `data/private/summary_comparison_figures/`.
+
+
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import math
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+ID = "Anonymized ID"
+DEFAULT_OUT = Path("results/figures/summary_comparison")
+DEFAULT_CSV_OUT = Path("data/private/summary_comparison_figures")
+
+INK, INK_2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+BLUE, ORANGE, GREEN, PURPLE, TEAL = "#257de0", "#f47230", "#4d9a63", "#7c5dfa", "#159a9c"
+
+plt.rcParams.update({
+    "font.family": ["Segoe UI", "DejaVu Sans"],
+    "font.size": 9.5,
+    "text.color": INK,
+    "axes.labelcolor": INK_2,
+    "xtick.color": INK_2,
+    "ytick.color": INK_2,
+    "axes.edgecolor": AXIS,
+    "axes.titlesize": 10.5,
+    "axes.titleweight": "semibold",
+    "figure.dpi": 150,
+    "savefig.bbox": "tight",
+})
+
+
+def _style(ax: plt.Axes) -> None:
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    ax.tick_params(length=0)
+
+
+def _discover_summary_paths(repo_root: Path) -> list[Path]:
+    found: list[Path] = []
+    results_dir = repo_root / "results"
+    if results_dir.is_dir():
+        found.extend(sorted(results_dir.glob("*/evaluation_summary.json")))
+        found.extend(sorted(results_dir.glob("*/*evaluation_summary*.json")))
+    if not found:
+        found.extend(sorted(Path(p) for p in glob.glob("evaluation_summary*.json")))
+        found.extend(sorted(Path(p) for p in glob.glob(str(repo_root / "evaluation_summary*.json"))))
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for p in found:
+        rp = str(p.resolve()) if p.exists() else str(p)
+        if rp not in seen:
+            seen.add(rp)
+            unique.append(p)
+    return unique
+
+
+def _load_summaries(paths: list[Path]) -> list[tuple[str, dict]]:
+    loaded: list[tuple[str, dict]] = []
+    for p in paths:
+        if not p.is_file():
+            continue
+        try:
+            payload = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        source_label = p.parent.name if p.parent.name not in ("", ".") else p.stem
+        loaded.append((source_label, payload))
+    return loaded
+
+
+def _extract_model_rows(summaries: list[tuple[str, dict]]) -> pd.DataFrame:
+    rows: list[dict] = []
+    for source, doc in summaries:
+        split_hash = str(doc.get("split_hash", ""))
+        comparisons = doc.get("comparisons", {})
+        if not isinstance(comparisons, dict):
+            continue
+        for comp_name, comp in comparisons.items():
+            if not isinstance(comp, dict):
+                continue
+            cohort = comp.get("cohort", {})
+            n_cohort = cohort.get("n", np.nan)
+            qc = comp.get("qc_exclusions", {}).get("not_in_cohort_by_label", {})
+            n_excl_0 = qc.get("0", qc.get(0, 0))
+            n_excl_1 = qc.get("1", qc.get(1, 0))
+            paired = comp.get("paired", {})
+            delta_auc = paired.get("delta_auc", np.nan)
+            p_val = paired.get("p_value", np.nan)
+            models = comp.get("models", {})
+            if not isinstance(models, dict):
+                continue
+            for m_name, m_info in models.items():
+                if not isinstance(m_info, dict):
+                    continue
+                metrics = m_info.get("metrics", {})
+                cis = m_info.get("bootstrap_ci", {})
+                auc_ci = cis.get("roc_auc", [np.nan, np.nan])
+                ba_ci = cis.get("balanced_accuracy", [np.nan, np.nan])
+                f1_ci = cis.get("f1", [np.nan, np.nan])
+                rows.append({
+                    "source": source,
+                    "split_hash": split_hash,
+                    "comparison": comp_name,
+                    "model": m_info.get("model", m_name),
+                    "n_cohort": n_cohort,
+                    "n_excl_0": n_excl_0,
+                    "n_excl_1": n_excl_1,
+                    "roc_auc": metrics.get("roc_auc", np.nan),
+                    "auc_ci_low": auc_ci[0] if len(auc_ci) > 0 else np.nan,
+                    "auc_ci_high": auc_ci[1] if len(auc_ci) > 1 else np.nan,
+                    "balanced_accuracy": metrics.get("balanced_accuracy", np.nan),
+                    "ba_ci_low": ba_ci[0] if len(ba_ci) > 0 else np.nan,
+                    "ba_ci_high": ba_ci[1] if len(ba_ci) > 1 else np.nan,
+                    "f1": metrics.get("f1", np.nan),
+                    "f1_ci_low": f1_ci[0] if len(f1_ci) > 0 else np.nan,
+                    "f1_ci_high": f1_ci[1] if len(f1_ci) > 1 else np.nan,
+                    "paired_delta_auc": delta_auc,
+                    "paired_p_value": p_val,
+                })
+    return pd.DataFrame(rows)
+
+
+def _extract_cross_study_rows(summaries: list[tuple[str, dict]]) -> pd.DataFrame:
+    rows: list[dict] = []
+    for source, doc in summaries:
+        split_hash = str(doc.get("split_hash", ""))
+        cross = doc.get("cross_study", {})
+        if not isinstance(cross, dict):
+            continue
+        for comp_name, comp_map in cross.items():
+            if not isinstance(comp_map, dict):
+                continue
+            for model_name, dir_map in comp_map.items():
+                if not isinstance(dir_map, dict):
+                    continue
+                for direction, payload in dir_map.items():
+                    if not isinstance(payload, dict):
+                        continue
+                    metrics = payload.get("metrics", {})
+                    cis = payload.get("bootstrap_ci", {})
+                    auc_ci = cis.get("roc_auc", [np.nan, np.nan])
+                    f1_ci = cis.get("f1", [np.nan, np.nan])
+                    tuning = payload.get("tuning_budget", {})
+                    rows.append({
+                        "source": source,
+                        "split_hash": split_hash,
+                        "comparison": comp_name,
+                        "model": model_name,
+                        "direction": direction,
+                        "n_train": payload.get("n_train", np.nan),
+                        "n_test": payload.get("n_test", np.nan),
+                        "roc_auc": metrics.get("roc_auc", np.nan),
+                        "auc_ci_low": auc_ci[0] if len(auc_ci) > 0 else np.nan,
+                        "auc_ci_high": auc_ci[1] if len(auc_ci) > 1 else np.nan,
+                        "balanced_accuracy": metrics.get("balanced_accuracy", np.nan),
+                        "f1": metrics.get("f1", np.nan),
+                        "f1_ci_low": f1_ci[0] if len(f1_ci) > 0 else np.nan,
+                        "f1_ci_high": f1_ci[1] if len(f1_ci) > 1 else np.nan,
+                        "inner_folds": tuning.get("inner_folds", np.nan),
+                        "n_trials": tuning.get("n_trials", np.nan),
+                    })
+    return pd.DataFrame(rows)
+
+
+def _extract_early_rows(summaries: list[tuple[str, dict]]) -> pd.DataFrame:
+    rows: list[dict] = []
+    for source, doc in summaries:
+        early = doc.get("early", {})
+        if not isinstance(early, dict):
+            continue
+        for key, payload in early.items():
+            if not isinstance(payload, dict):
+                continue
+            m_ctrl = payload.get("metrics_against_stated_controls", {})
+            rows.append({
+                "source": source,
+                "early_key": key,
+                "model": payload.get("model", key),
+                "n_early_patients": payload.get("n_early_patients", np.nan),
+                "n_controls": payload.get("n_controls", np.nan),
+                "early_sensitivity": payload.get("early_sensitivity", np.nan),
+                "early_mean_probability": payload.get("early_mean_probability", np.nan),
+                "early_roc_auc": m_ctrl.get("roc_auc", np.nan),
+                "early_balanced_accuracy": m_ctrl.get("balanced_accuracy", np.nan),
+                "early_f1": m_ctrl.get("f1", np.nan),
+            })
+    return pd.DataFrame(rows)
+
+
+def _extract_shuffled_rows(summaries: list[tuple[str, dict]]) -> pd.DataFrame:
+    rows: list[dict] = []
+    for source, doc in summaries:
+        shuf = doc.get("shuffled_label_diagnostic", {})
+        if not isinstance(shuf, dict):
+            continue
+        for comp_name, model_map in shuf.items():
+            if not isinstance(model_map, dict):
+                continue
+            for model_name, val in model_map.items():
+                rows.append({
+                    "source": source,
+                    "comparison": comp_name,
+                    "model": model_name,
+                    "shuffled_auc": float(val),
+                })
+    return pd.DataFrame(rows)
+
+
+def _extract_confound_rows(summaries: list[tuple[str, dict]]) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    demo_rows: list[dict] = []
+    study_rows: list[dict] = []
+    ind_rows: list[dict] = []
+    for source, doc in summaries:
+        conf = doc.get("confounds", {})
+        if not isinstance(conf, dict):
+            continue
+        for comp_name, c_body in conf.items():
+            if not isinstance(c_body, dict):
+                continue
+            demo = c_body.get("demographic", {})
+            age_sp = demo.get("age_probability_spearman", {})
+            mot_sp = demo.get("motion_probability_spearman", {})
+            demo_rows.append({
+                "source": source,
+                "comparison": comp_name,
+                "age_n": age_sp.get("n", np.nan),
+                "age_rho": age_sp.get("rho", np.nan),
+                "motion_n": mot_sp.get("n", np.nan),
+                "motion_rho": mot_sp.get("rho", np.nan),
+            })
+            st_bal = demo.get("study_balance", {})
+            if isinstance(st_bal, dict):
+                for study_name, s_info in st_bal.items():
+                    if not isinstance(s_info, dict):
+                        continue
+                    lc = s_info.get("label_counts", {})
+                    sc = s_info.get("sex_raw_counts", {})
+                    study_rows.append({
+                        "source": source,
+                        "comparison": comp_name,
+                        "study": study_name,
+                        "n": s_info.get("n", np.nan),
+                        "mean_age": s_info.get("mean_age", np.nan),
+                        "n_ctrl": lc.get("0", lc.get(0, np.nan)),
+                        "n_pat": lc.get("1", lc.get(1, np.nan)),
+                        "sex_1": sc.get("1", sc.get(1, np.nan)),
+                        "sex_2": sc.get("2", sc.get(2, np.nan)),
+                    })
+            c_ind = c_body.get("cognition_indicators", {})
+            if isinstance(c_ind, dict):
+                for study_name, lbl_map in c_ind.items():
+                    if not isinstance(lbl_map, dict):
+                        continue
+                    for lbl_key, l_info in lbl_map.items():
+                        if not isinstance(l_info, dict):
+                            continue
+                        flags = l_info.get("nonzero_flag_rates", {})
+                        if isinstance(flags, dict):
+                            for feat, rate in flags.items():
+                                ind_rows.append({
+                                    "source": source,
+                                    "comparison": comp_name,
+                                    "study": study_name,
+                                    "label": str(lbl_key),
+                                    "n_group": l_info.get("n", np.nan),
+                                    "indicator": feat,
+                                    "flag_rate": float(rate),
+                                })
+    return pd.DataFrame(demo_rows), pd.DataFrame(study_rows), pd.DataFrame(ind_rows)
+
+
+def fig01_all_models_auc_forest(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_models.drop_duplicates(subset=["model", "n_cohort", "roc_auc"]).sort_values("roc_auc")
+    sub.to_csv(csv_dir / "fig01_all_models_auc_forest.csv", index=False)
+    fig, ax = plt.subplots(figsize=(8.2, 4.8))
+    y = np.arange(len(sub))
+    labels = [f"{r['model']} (n={int(r['n_cohort'])})" for _, r in sub.iterrows()]
+    for yi, (_, r) in enumerate(sub.iterrows()):
+        m_str = str(r["model"])
+        col = BLUE if "cognition" in m_str and "fmri" not in m_str else (
+            GREEN if "cognition_fmri" in m_str else ORANGE
+        )
+        ax.plot([r["auc_ci_low"], r["auc_ci_high"]], [yi, yi], color=col, lw=2)
+        ax.scatter(r["roc_auc"], yi, color=col, s=60, edgecolor="white", zorder=3)
+        ax.text(r["auc_ci_high"] + 0.01, yi, f"{r['roc_auc']:.3f}", va="center", fontsize=8.5)
+    ax.axvline(0.5, color=AXIS, lw=1, ls="--")
+    ax.set_yticks(y, labels)
+    ax.set_xlim(0.4, 1.02)
+    ax.set_xlabel("Held-out ROC-AUC (95% bootstrap CI)")
+    ax.set_title("01. All evaluated models: held-out ROC-AUC comparison", loc="left")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig01_all_models_auc_forest.png")
+    plt.close(fig)
+
+
+def fig02_multi_metric_dumbbell(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_models.drop_duplicates(subset=["model", "n_cohort"]).sort_values("roc_auc", ascending=True)
+    sub.to_csv(csv_dir / "fig02_multi_metric_dumbbell.csv", index=False)
+    fig, ax = plt.subplots(figsize=(8.5, 5.0))
+    y = np.arange(len(sub))
+    ax.scatter(sub["roc_auc"], y - 0.16, color=BLUE, s=50, label="ROC-AUC")
+    ax.scatter(sub["balanced_accuracy"], y, color=GREEN, s=50, label="Balanced Acc")
+    ax.scatter(sub["f1"], y + 0.16, color=ORANGE, s=50, label="F1")
+    for yi, (_, r) in enumerate(sub.iterrows()):
+        vals = [r["roc_auc"], r["balanced_accuracy"], r["f1"]]
+        ax.plot([min(vals), max(vals)], [yi - 0.16, yi + 0.16], color=AXIS, lw=1, zorder=1)
+    ax.set_yticks(y, sub["model"])
+    ax.set_xlim(0.35, 1.0)
+    ax.set_xlabel("Score")
+    ax.set_title("02. Multi-metric spread: ROC-AUC vs balanced accuracy vs F1", loc="left")
+    ax.legend(frameon=False, loc="lower right")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig02_multi_metric_dumbbell.png")
+    plt.close(fig)
+
+
+def fig03_modality_ablation_bridge(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    wanted = ["lr_fmri", "lr_cognition", "lr_cognition_fmri"]
+    sub = df_models[df_models["model"].isin(wanted)].copy()
+    sub["_prio"] = np.where(sub["n_cohort"] == 173, 0, 1)
+    sub = sub.sort_values(["_prio", "roc_auc"]).drop_duplicates("model", keep="first").sort_values("roc_auc")
+    sub.to_csv(csv_dir / "fig03_modality_ablation_bridge.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.5, 4.2))
+    x = np.arange(len(sub))
+    ax.plot(x, sub["roc_auc"], marker="o", color=BLUE, lw=2.2, markersize=7)
+    ax.fill_between(x, sub["auc_ci_low"], sub["auc_ci_high"], color=BLUE, alpha=0.15)
+    for xi, (_, r) in enumerate(sub.iterrows()):
+        ax.text(xi, r["roc_auc"] + 0.025, f"{r['roc_auc']:.3f} (n={int(r['n_cohort'])})", ha="center", fontsize=8.5)
+    xtick_labels = [f"{r['model']}\n({r['source']})" for _, r in sub.iterrows()]
+    ax.set_xticks(x, xtick_labels)
+    ax.set_ylim(0.45, 1.02)
+    ax.set_ylabel("ROC-AUC")
+    ax.set_title("03. Modality bridge: 28-net fMRI, cognition, and joint LR", loc="left")
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig03_modality_ablation_bridge.png")
+    plt.close(fig)
+
+
+def fig04_fmri_representation_chart(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    fmri_models = ["lr_fmri", "xgb_fmri", "lr_fmri_edges", "bnt_fmri"]
+    sub = df_models[df_models["model"].isin(fmri_models)].drop_duplicates("model").sort_values("roc_auc")
+    sub.to_csv(csv_dir / "fig04_fmri_representation_chart.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.6, 4.2))
+    y = np.arange(len(sub))
+    repr_tag = {
+        "lr_fmri": "28-net LR",
+        "xgb_fmri": "28-net XGB",
+        "lr_fmri_edges": "19.9k-edge LR",
+        "bnt_fmri": "19.9k-edge BNT",
+    }
+    cols = [ORANGE if "bnt" in m else (GREEN if "edges" in m else BLUE) for m in sub["model"]]
+    ax.barh(y, sub["roc_auc"], color=cols, height=0.58)
+    for yi, (_, r) in enumerate(sub.iterrows()):
+        ax.text(r["roc_auc"] + 0.012, yi, f"{r['roc_auc']:.3f}", va="center", fontsize=9)
+    ax.axvline(0.5, color=AXIS, lw=1, ls="--")
+    ax.set_yticks(y, [f"{r['model']} [{repr_tag.get(r['model'], '')}]" for _, r in sub.iterrows()])
+    ax.set_xlim(0.4, 0.88)
+    ax.set_xlabel("Held-out ROC-AUC (n=187)")
+    ax.set_title("04. Resting-state fMRI representations: summarized vs 19,900 edges", loc="left")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig04_fmri_representation_chart.png")
+    plt.close(fig)
+
+
+def fig05_complexity_vs_auc(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_models.drop_duplicates("model").copy()
+    complexity_map = {
+        "lr_fmri": 1.0,
+        "lr_cognition": 1.5,
+        "lr_cognition_fmri": 2.0,
+        "lr_fmri_edges": 2.5,
+        "xgb_fmri": 3.5,
+        "xgb_cognition": 4.0,
+        "ft_cognition": 5.0,
+        "bnt_fmri": 5.5,
+    }
+    sub["complexity_rank"] = sub["model"].map(complexity_map).fillna(3.0)
+    sub.to_csv(csv_dir / "fig05_complexity_vs_auc.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.8, 4.4))
+    for _, r in sub.iterrows():
+        col = BLUE if "lr" in str(r["model"]) else (GREEN if "xgb" in str(r["model"]) else ORANGE)
+        ax.errorbar(
+            r["complexity_rank"], r["roc_auc"],
+            yerr=[[max(0.0, r["roc_auc"] - r["auc_ci_low"])], [max(0.0, r["auc_ci_high"] - r["roc_auc"])]],
+            fmt="o", color=col, capsize=3, markersize=7
+        )
+        ax.text(r["complexity_rank"] + 0.08, r["roc_auc"], str(r["model"]), fontsize=8, va="center")
+    ax.axhline(0.5, color=AXIS, lw=1, ls="--")
+    ax.set_xlim(0.5, 6.6)
+    ax.set_ylim(0.42, 1.0)
+    ax.set_xlabel("Model & feature-space complexity tier (ordinal)")
+    ax.set_ylabel("Held-out ROC-AUC")
+    ax.set_title("05. Model complexity vs held-out discrimination", loc="left")
+    ax.grid(color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig05_complexity_vs_auc.png")
+    plt.close(fig)
+
+
+def fig06_paired_delta_auc(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    paired_df = df_models.drop_duplicates(subset=["source", "comparison", "paired_delta_auc", "paired_p_value"]).copy()
+    paired_df = paired_df.dropna(subset=["paired_delta_auc"]).sort_values("paired_delta_auc")
+    paired_df.to_csv(csv_dir / "fig06_paired_delta_auc.csv", index=False)
+    fig, ax = plt.subplots(figsize=(8.0, 4.2))
+    y = np.arange(len(paired_df))
+    cols = [GREEN if d >= 0 else ORANGE for d in paired_df["paired_delta_auc"]]
+    ax.barh(y, paired_df["paired_delta_auc"], color=cols, height=0.55)
+    ax.axvline(0, color=INK, lw=1)
+    for yi, (_, r) in enumerate(paired_df.iterrows()):
+        d = r["paired_delta_auc"]
+        p = r["paired_p_value"]
+        offset = 0.005 if d >= 0 else -0.005
+        ha = "left" if d >= 0 else "right"
+        ax.text(d + offset, yi, f"{d:+.3f} (p={p:.4f})", va="center", ha=ha, fontsize=8.2)
+    ax.set_yticks(y, [f"{r['comparison']} [{r['source']}]" for _, r in paired_df.iterrows()])
+    ax.set_xlim(-0.22, 0.12)
+    ax.set_xlabel("Paired Delta ROC-AUC (second - first model)")
+    ax.set_title("06. Paired model differences (Delta AUC and p-values)", loc="left")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig06_paired_delta_auc.png")
+    plt.close(fig)
+
+
+def fig07_ci_width_comparison(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_models.drop_duplicates("model").copy()
+    sub["auc_ci_width"] = sub["auc_ci_high"] - sub["auc_ci_low"]
+    sub["ba_ci_width"] = sub["ba_ci_high"] - sub["ba_ci_low"]
+    sub["f1_ci_width"] = sub["f1_ci_high"] - sub["f1_ci_low"]
+    sub = sub.sort_values("auc_ci_width")
+    sub.to_csv(csv_dir / "fig07_ci_width_comparison.csv", index=False)
+    fig, ax = plt.subplots(figsize=(8.0, 4.4))
+    y = np.arange(len(sub))
+    ax.scatter(sub["auc_ci_width"], y - 0.15, color=BLUE, s=45, label="ROC-AUC CI width")
+    ax.scatter(sub["ba_ci_width"], y, color=GREEN, s=45, label="Bal. Acc CI width")
+    ax.scatter(sub["f1_ci_width"], y + 0.15, color=ORANGE, s=45, label="F1 CI width")
+    ax.set_yticks(y, [f"{r['model']} (n={int(r['n_cohort'])})" for _, r in sub.iterrows()])
+    ax.set_xlabel("95% Bootstrap CI span (high - low)")
+    ax.set_title("07. Estimation uncertainty across cohorts and metrics", loc="left")
+    ax.legend(frameon=False, loc="lower right")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig07_ci_width_comparison.png")
+    plt.close(fig)
+
+
+def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    piv = df_cross.pivot_table(index=["source", "model"], columns="direction", values="roc_auc").dropna()
+    piv.to_csv(csv_dir / "fig08_cross_study_slopegraph.csv")
+    c1, c2 = "COBRE_to_BrainGluSchi", "BrainGluSchi_to_COBRE"
+    fig, ax = plt.subplots(figsize=(7.6, 5.0))
+    if c1 in piv.columns and c2 in piv.columns:
+        for (src, mod), r in piv.iterrows():
+            col = BLUE if "cognition" in mod else ORANGE
+            ax.plot([0, 1], [r[c1], r[c2]], marker="o", color=col, alpha=0.8, lw=1.8)
+            ax.text(-0.04, r[c1], f"{mod}: {r[c1]:.2f}", ha="right", va="center", fontsize=7.8)
+            ax.text(1.04, r[c2], f"{r[c2]:.2f}", ha="left", va="center", fontsize=7.8)
+    ax.axhline(0.5, color=AXIS, lw=1, ls="--")
+    ax.set_xticks([0, 1], ["COBRE -> BrainGluSchi", "BrainGluSchi -> COBRE"])
+    ax.set_xlim(-0.48, 1.35)
+    ax.set_ylim(0.45, 1.0)
+    ax.set_ylabel("Cross-study ROC-AUC")
+    ax.set_title("08. Bidirectional cross-study transfer slopegraph", loc="left")
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig08_cross_study_slopegraph.png")
+    plt.close(fig)
+
+
+def fig09_cross_vs_pooled_auc(df_models: pd.DataFrame, df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    pooled = df_models.groupby("model", as_index=False)["roc_auc"].mean().rename(columns={"roc_auc": "pooled_auc"})
+    x_mean = df_cross.groupby("model", as_index=False)["roc_auc"].mean().rename(columns={"roc_auc": "cross_study_mean_auc"})
+    merged = pooled.merge(x_mean, on="model", how="inner").sort_values("pooled_auc")
+    merged.to_csv(csv_dir / "fig09_cross_vs_pooled_auc.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.8, 4.4))
+    y = np.arange(len(merged))
+    ax.scatter(merged["pooled_auc"], y, color=BLUE, s=60, label="Pooled CV ROC-AUC")
+    ax.scatter(merged["cross_study_mean_auc"], y, color=ORANGE, s=60, label="Mean Cross-Study ROC-AUC")
+    for yi, (_, r) in enumerate(merged.iterrows()):
+        ax.plot([r["cross_study_mean_auc"], r["pooled_auc"]], [yi, yi], color=INK_2, lw=1.4)
+    ax.set_yticks(y, merged["model"])
+    ax.set_xlim(0.45, 1.0)
+    ax.set_xlabel("ROC-AUC")
+    ax.set_title("09. Pooled held-out ROC-AUC vs mean cross-study transfer", loc="left")
+    ax.legend(frameon=False, loc="lower right")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig09_cross_vs_pooled_auc.png")
+    plt.close(fig)
+
+
+def fig10_cross_study_f1_vs_auc(df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    df_cross.to_csv(csv_dir / "fig10_cross_study_f1_vs_auc.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.6, 4.6))
+    for direction, grp in df_cross.groupby("direction"):
+        marker = "o" if "COBRE_to" in str(direction) else "^"
+        for _, r in grp.iterrows():
+            col = BLUE if "cognition" in str(r["model"]) else ORANGE
+            ax.scatter(r["roc_auc"], r["f1"], marker=marker, color=col, s=60, alpha=0.85)
+            ax.text(r["roc_auc"] + 0.008, r["f1"], f"{r['model']} ({str(direction)[:5]})", fontsize=7.2, va="center")
+    ax.plot([0.45, 0.95], [0.45, 0.95], color=AXIS, lw=1, ls=":")
+    ax.set_xlim(0.45, 0.98)
+    ax.set_ylim(0.25, 0.92)
+    ax.set_xlabel("Cross-study ROC-AUC")
+    ax.set_ylabel("Cross-study F1")
+    ax.set_title("10. Cross-study ranking (ROC-AUC) vs thresholded F1", loc="left")
+    ax.grid(color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig10_cross_study_f1_vs_auc.png")
+    plt.close(fig)
+
+
+def fig11_train_asymmetry_impact(df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_cross.copy()
+    sub["train_cohort"] = np.where(sub["direction"].astype(str).str.startswith("COBRE"), "Larger train (COBRE)", "Smaller train (BrainGluSchi)")
+    grp = sub.groupby(["train_cohort", "model"], as_index=False)["roc_auc"].mean()
+    grp.to_csv(csv_dir / "fig11_train_asymmetry_impact.csv", index=False)
+    piv = grp.pivot(index="model", columns="train_cohort", values="roc_auc").dropna()
+    fig, ax = plt.subplots(figsize=(7.8, 4.4))
+    y = np.arange(len(piv))
+    if "Larger train (COBRE)" in piv.columns and "Smaller train (BrainGluSchi)" in piv.columns:
+        ax.barh(y - 0.16, piv["Larger train (COBRE)"], height=0.32, color=BLUE, label="Train on COBRE")
+        ax.barh(y + 0.16, piv["Smaller train (BrainGluSchi)"], height=0.32, color=PURPLE, label="Train on BrainGluSchi")
+    ax.axvline(0.5, color=AXIS, lw=1, ls="--")
+    ax.set_yticks(y, piv.index)
+    ax.set_xlim(0.45, 1.0)
+    ax.set_xlabel("Transfer ROC-AUC")
+    ax.set_title("11. Training cohort size asymmetry on cross-study transfer", loc="left")
+    ax.legend(frameon=False, loc="lower right")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig11_train_asymmetry_impact.png")
+    plt.close(fig)
+
+
+def fig12_tuning_budget_vs_transfer(df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_cross.dropna(subset=["n_trials"]).copy()
+    sub["budget_label"] = sub.apply(lambda r: f"folds={int(r['inner_folds'])}, trials={int(r['n_trials'])}", axis=1)
+    sub.to_csv(csv_dir / "fig12_tuning_budget_vs_transfer.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.6, 4.4))
+    for b_lbl, grp in sub.groupby("budget_label"):
+        ax.scatter(grp["n_trials"], grp["roc_auc"], s=65, label=b_lbl, alpha=0.85)
+    ax.axhline(0.5, color=AXIS, lw=1, ls="--")
+    ax.set_xlabel("Inner tuning trials (n_trials)")
+    ax.set_ylabel("Cross-study ROC-AUC")
+    ax.set_title("12. Inner hyperparameter tuning budget vs cross-study AUC", loc="left")
+    ax.legend(frameon=False)
+    ax.grid(color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig12_tuning_budget_vs_transfer.png")
+    plt.close(fig)
+
+
+def fig13_cross_study_ci_strip(df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_cross.copy()
+    sub["label_row"] = sub["model"] + " | " + sub["direction"].astype(str).str.replace("_to_", "->")
+    sub = sub.sort_values("roc_auc")
+    sub.to_csv(csv_dir / "fig13_cross_study_ci_strip.csv", index=False)
+    fig, ax = plt.subplots(figsize=(8.6, 5.6))
+    y = np.arange(len(sub))
+    for yi, (_, r) in enumerate(sub.iterrows()):
+        ax.plot([r["auc_ci_low"], r["auc_ci_high"]], [yi, yi], color=BLUE, lw=1.8)
+        ax.scatter(r["roc_auc"], yi, color=ORANGE, s=45, zorder=3)
+        ax.text(r["auc_ci_high"] + 0.01, yi, f"{r['roc_auc']:.2f} (n={int(r['n_test'])})", va="center", fontsize=7.5)
+    ax.axvline(0.5, color=AXIS, lw=1, ls="--")
+    ax.set_yticks(y, sub["label_row"])
+    ax.set_xlim(0.35, 1.08)
+    ax.set_xlabel("Cross-study ROC-AUC (95% CI & test n)")
+    ax.set_title("13. Cross-study transfer intervals across test cohort sizes", loc="left")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig13_cross_study_ci_strip.png")
+    plt.close(fig)
+
+
+def fig14_early_vs_full_auc(df_models: pd.DataFrame, df_early: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    full_m = df_models.groupby("model", as_index=False)["roc_auc"].mean().rename(columns={"roc_auc": "full_auc"})
+    early_m = df_early.groupby("model", as_index=False)["early_roc_auc"].mean()
+    merged = full_m.merge(early_m, on="model", how="inner").sort_values("full_auc")
+    merged.to_csv(csv_dir / "fig14_early_vs_full_auc.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.8, 4.4))
+    y = np.arange(len(merged))
+    ax.scatter(merged["full_auc"], y, color=BLUE, s=60, label="Full cohort ROC-AUC")
+    ax.scatter(merged["early_roc_auc"], y, color=ORANGE, s=60, label="Early Sz vs Ctrl ROC-AUC")
+    for yi, (_, r) in enumerate(merged.iterrows()):
+        ax.plot([r["early_roc_auc"], r["full_auc"]], [yi, yi], color=INK_2, lw=1.3)
+    ax.axvline(0.5, color=AXIS, lw=1, ls="--")
+    ax.set_yticks(y, merged["model"])
+    ax.set_xlim(0.35, 1.0)
+    ax.set_xlabel("ROC-AUC")
+    ax.set_title("14. Early-illness subgroup ROC-AUC vs overall cohort ROC-AUC", loc="left")
+    ax.legend(frameon=False, loc="lower right")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig14_early_vs_full_auc.png")
+    plt.close(fig)
+
+
+def fig15_early_sensitivity_and_prob(df_early: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_early.drop_duplicates(subset=["model", "n_early_patients", "early_sensitivity"]).sort_values("early_sensitivity")
+    sub.to_csv(csv_dir / "fig15_early_sensitivity_and_prob.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.8, 4.4))
+    y = np.arange(len(sub))
+    ax.scatter(sub["early_sensitivity"], y - 0.14, color=ORANGE, s=55, label="Early sensitivity")
+    ax.scatter(sub["early_mean_probability"], y + 0.14, color=BLUE, s=55, label="Early mean probability")
+    ax.set_yticks(y, [f"{r['model']} (n={int(r['n_early_patients'])})" for _, r in sub.iterrows()])
+    ax.set_xlim(0.15, 0.95)
+    ax.set_xlabel("Rate / probability on Early Sz patients")
+    ax.set_title("15. Early-illness sensitivity and mean predicted patient probability", loc="left")
+    ax.legend(frameon=False, loc="lower right")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig15_early_sensitivity_and_prob.png")
+    plt.close(fig)
+
+
+def fig16_early_bal_acc_f1(df_early: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_early.drop_duplicates(subset=["model", "n_early_patients", "early_balanced_accuracy"]).sort_values("early_balanced_accuracy")
+    sub.to_csv(csv_dir / "fig16_early_bal_acc_f1.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.8, 4.4))
+    y = np.arange(len(sub))
+    ax.barh(y - 0.16, sub["early_balanced_accuracy"], height=0.32, color=GREEN, label="Balanced accuracy")
+    ax.barh(y + 0.16, sub["early_f1"], height=0.32, color=PURPLE, label="F1 score")
+    ax.axvline(0.5, color=AXIS, lw=1, ls="--")
+    ax.set_yticks(y, sub["model"])
+    ax.set_xlim(0.2, 0.95)
+    ax.set_xlabel("Score vs stated controls")
+    ax.set_title("16. Early-illness balanced accuracy and F1 across models", loc="left")
+    ax.legend(frameon=False, loc="lower right")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig16_early_bal_acc_f1.png")
+    plt.close(fig)
+
+
+def fig17_early_sample_context(df_early: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_early.drop_duplicates(subset=["source", "n_early_patients", "n_controls"]).copy()
+    sub.to_csv(csv_dir / "fig17_early_sample_context.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.4, 4.0))
+    x = np.arange(len(sub))
+    ax.bar(x - 0.16, sub["n_early_patients"], width=0.32, color=ORANGE, label="Early Sz patients")
+    ax.bar(x + 0.16, sub["n_controls"], width=0.32, color=BLUE, label="Reference controls")
+    ax.set_xticks(x, sub["source"])
+    ax.set_ylabel("Participants (n)")
+    ax.set_title("17. Early-illness vs control subgroup counts by summary", loc="left")
+    ax.legend(frameon=False)
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig17_early_sample_context.png")
+    plt.close(fig)
+
+
+def fig18_shuffled_label_gate(df_shuf: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_shuf.sort_values("shuffled_auc")
+    sub.to_csv(csv_dir / "fig18_shuffled_label_gate.csv", index=False)
+    fig, ax = plt.subplots(figsize=(8.2, 4.6))
+    y = np.arange(len(sub))
+    cols = [ORANGE if v > 0.52 else BLUE for v in sub["shuffled_auc"]]
+    ax.barh(y, sub["shuffled_auc"], color=cols, height=0.6)
+    ax.axvline(0.5, color=AXIS, lw=1)
+    ax.axvline(0.55, color=INK_2, lw=1.2, ls="--")
+    ax.text(0.552, len(sub) - 0.5, "0.55 gate", va="top", fontsize=8, color=INK_2)
+    ax.set_yticks(y, [f"{r['model']} [{r['source']}]" for _, r in sub.iterrows()])
+    ax.set_xlim(0.4, 0.62)
+    ax.set_xlabel("Shuffled-label ROC-AUC")
+    ax.set_title("18. Shuffled-label diagnostic against 0.55 gate", loc="left")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig18_shuffled_label_gate.png")
+    plt.close(fig)
+
+
+def fig19_age_motion_correlations(df_demo: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_demo.drop_duplicates(subset=["source", "comparison"]).copy()
+    sub.to_csv(csv_dir / "fig19_age_motion_correlations.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.8, 4.2))
+    y = np.arange(len(sub))
+    ax.scatter(sub["age_rho"], y - 0.14, color=BLUE, s=55, label="Age Spearman rho")
+    valid_m = sub["motion_rho"].notna()
+    ax.scatter(sub.loc[valid_m, "motion_rho"], y[valid_m.to_numpy()] + 0.14, color=ORANGE, s=55, label="Motion Spearman rho")
+    ax.axvline(0, color=AXIS, lw=1)
+    ax.set_yticks(y, [f"{r['comparison']} [{r['source']}]" for _, r in sub.iterrows()])
+    ax.set_xlim(-0.15, 0.35)
+    ax.set_xlabel("Spearman correlation with predicted probability")
+    ax.set_title("19. Age and head-motion correlations with predicted risk", loc="left")
+    ax.legend(frameon=False, loc="lower right")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig19_age_motion_correlations.png")
+    plt.close(fig)
+
+
+def fig20_cohort_and_qc_exclusions(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_models.drop_duplicates(subset=["source", "n_cohort", "n_excl_0", "n_excl_1"]).copy()
+    sub["total_excl"] = pd.to_numeric(sub["n_excl_0"], errors="coerce").fillna(0) + pd.to_numeric(sub["n_excl_1"], errors="coerce").fillna(0)
+    sub.to_csv(csv_dir / "fig20_cohort_and_qc_exclusions.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.8, 4.2))
+    x = np.arange(len(sub))
+    ax.bar(x, sub["n_cohort"], width=0.45, color=BLUE, label="Included cohort (n)")
+    ax.bar(x, sub["total_excl"], bottom=sub["n_cohort"], width=0.45, color=ORANGE, label="Excluded QC/missing (0+1)")
+    xtick_labels = [f"{r['source']}\n(n={int(r['n_cohort'])})" for _, r in sub.iterrows()]
+    ax.set_xticks(x, xtick_labels)
+    ax.set_ylabel("Participants")
+    ax.set_title("20. Cohort size vs QC/missingness exclusions", loc="left")
+    ax.legend(frameon=False)
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig20_cohort_and_qc_exclusions.png")
+    plt.close(fig)
+
+
+def fig21_study_demographics_balance(df_study: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_study.drop_duplicates(subset=["source", "study", "n"]).copy()
+    sub.to_csv(csv_dir / "fig21_study_demographics_balance.csv", index=False)
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0), gridspec_kw={"wspace": 0.3})
+    labels = [f"{r['source']}\n{r['study']}" for _, r in sub.iterrows()]
+    x = np.arange(len(sub))
+    axes[0].bar(x - 0.16, sub["n_ctrl"], width=0.32, color=BLUE, label="Controls (0)")
+    axes[0].bar(x + 0.16, sub["n_pat"], width=0.32, color=ORANGE, label="Patients (1)")
+    axes[0].set_xticks(x, labels)
+    axes[0].tick_params(axis="x", labelsize=7.5)
+    axes[0].set_ylabel("Count")
+    axes[0].set_title("Study class balance", loc="left")
+    axes[0].legend(frameon=False, fontsize=8)
+
+    axes[1].bar(x, sub["mean_age"], width=0.45, color=GREEN)
+    axes[1].set_xticks(x, labels)
+    axes[1].tick_params(axis="x", labelsize=7.5)
+    axes[1].set_ylabel("Mean age (years)")
+    axes[1].set_title("Mean age by study & summary", loc="left")
+    for ax in axes:
+        ax.grid(axis="y", color=GRID, lw=0.8)
+        _style(ax)
+    fig.suptitle("21. Study-level sample & age balance across summaries", x=0.02, y=1.02, ha="left", fontweight="semibold")
+    fig.savefig(out_dir / "fig21_study_demographics_balance.png")
+    plt.close(fig)
+
+
+def fig22_indicator_heatmap(df_ind: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    if df_ind.empty:
+        fig, ax = plt.subplots(figsize=(7.0, 3.5))
+        ax.text(0.5, 0.5, "No nonzero cognition indicators in summary", ha="center", va="center")
+        _style(ax)
+        fig.savefig(out_dir / "fig22_indicator_heatmap.png")
+        plt.close(fig)
+        return
+    df_ind.to_csv(csv_dir / "fig22_indicator_heatmap.csv", index=False)
+    top_feats = df_ind.groupby("indicator")["flag_rate"].mean().sort_values(ascending=False).head(12).index
+    sub = df_ind[df_ind["indicator"].isin(top_feats)].copy()
+    sub["cell"] = sub["study"] + "_lbl" + sub["label"]
+    piv = sub.pivot_table(index="indicator", columns="cell", values="flag_rate", aggfunc="mean").fillna(0.0)
+    fig, ax = plt.subplots(figsize=(8.4, 5.0))
+    im = ax.imshow(piv.to_numpy(), cmap="Oranges", aspect="auto", vmin=0, vmax=max(0.1, float(piv.to_numpy().max())))
+    ax.set_xticks(range(len(piv.columns)), piv.columns, rotation=30, ha="right")
+    ax.set_yticks(range(len(piv.index)), piv.index)
+    fig.colorbar(im, ax=ax, fraction=0.04, pad=0.03)
+    ax.set_title("22. Nonzero cognitive missing-indicator flag rates", loc="left")
+    fig.savefig(out_dir / "fig22_indicator_heatmap.png")
+    plt.close(fig)
+
+
+def fig23_cobre_vs_bgs_indicators(df_ind: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    if df_ind.empty:
+        fig, ax = plt.subplots(figsize=(7.0, 3.5))
+        ax.text(0.5, 0.5, "No indicator rates to compare across studies", ha="center", va="center")
+        _style(ax)
+        fig.savefig(out_dir / "fig23_cobre_vs_bgs_indicators.png")
+        plt.close(fig)
+        return
+    piv = df_ind.groupby(["indicator", "study"], as_index=False)["flag_rate"].mean().pivot(index="indicator", columns="study", values="flag_rate").fillna(0.0)
+    piv["diff_cobre_minus_bgs"] = piv.get("COBRE", 0.0) - piv.get("BrainGluSchi", 0.0)
+    piv = piv.sort_values("diff_cobre_minus_bgs").tail(12)
+    piv.to_csv(csv_dir / "fig23_cobre_vs_bgs_indicators.csv")
+    fig, ax = plt.subplots(figsize=(8.0, 4.6))
+    y = np.arange(len(piv))
+    ax.barh(y, piv["diff_cobre_minus_bgs"], color=BLUE, height=0.6)
+    ax.axvline(0, color=INK, lw=1)
+    ax.set_yticks(y, piv.index)
+    ax.set_xlabel("Mean flag rate difference (COBRE - BrainGluSchi)")
+    ax.set_title("23. Study shift in cognitive missing-sentinel rates", loc="left")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig23_cobre_vs_bgs_indicators.png")
+    plt.close(fig)
+
+
+def fig24_patient_confound_availability(summaries: list[tuple[str, dict]], out_dir: Path, csv_dir: Path) -> None:
+    rows = []
+    for source, doc in summaries:
+        for comp_name, c_body in doc.get("confounds", {}).items():
+            po = c_body.get("patient_only", {}) if isinstance(c_body, dict) else {}
+            for field in ("medication", "illness_duration"):
+                status = po.get(field, {}).get("status", "unknown") if isinstance(po.get(field), dict) else "unknown"
+                rows.append({"source": source, "comparison": comp_name, "field": field, "available": 1 if status == "available" else 0, "status": status})
+    df = pd.DataFrame(rows)
+    df.to_csv(csv_dir / "fig24_patient_confound_availability.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.4, 3.6))
+    y = np.arange(len(df))
+    cols = [GREEN if v == 1 else ORANGE for v in df["available"]]
+    ax.barh(y, np.ones(len(df)), color=cols, height=0.55)
+    for yi, (_, r) in enumerate(df.iterrows()):
+        ax.text(0.5, yi, str(r["status"]), ha="center", va="center", color="white", fontsize=8.5, fontweight="semibold")
+    ax.set_yticks(y, [f"{r['source']} | {r['field']}" for _, r in df.iterrows()])
+    ax.set_xticks([])
+    ax.set_title("24. Patient-only clinical metadata availability status", loc="left")
+    _style(ax)
+    fig.savefig(out_dir / "fig24_patient_confound_availability.png")
+    plt.close(fig)
+
+
+def fig25_split_hash_coverage(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_models.copy()
+    sub["short_hash"] = sub["split_hash"].astype(str).str.slice(0, 10)
+    grp = sub.groupby(["short_hash", "source"], as_index=False).agg(n_models=("model", "nunique"), n_cohort=("n_cohort", "first"))
+    grp.to_csv(csv_dir / "fig25_split_hash_coverage.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.6, 3.8))
+    x = np.arange(len(grp))
+    ax.bar(x, grp["n_cohort"], width=0.45, color=TEAL)
+    for xi, (_, r) in enumerate(grp.iterrows()):
+        ax.text(xi, r["n_cohort"] + 4, f"{int(r['n_models'])} models", ha="center", fontsize=8.5)
+    xtick_labels = [f"{r['short_hash']}\n({r['source']})" for _, r in grp.iterrows()]
+    ax.set_xticks(x, xtick_labels)
+    ax.set_ylabel("Cohort size (n)")
+    ax.set_title("25. Split-hash groups, cohort sizes, and evaluated model counts", loc="left")
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig25_split_hash_coverage.png")
+    plt.close(fig)
+
+
+def fig26_cross_summary_consistency(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    counts = df_models["model"].value_counts()
+    dup_models = counts[counts > 1].index.tolist()
+    sub = df_models[df_models["model"].isin(dup_models)].copy()
+    sub.to_csv(csv_dir / "fig26_cross_summary_consistency.csv", index=False)
+    fig, ax = plt.subplots(figsize=(8.0, 4.2))
+    for i, mod in enumerate(dup_models):
+        m_df = sub[sub["model"] == mod]
+        ax.scatter([i] * len(m_df), m_df["roc_auc"], s=65, color=BLUE, zorder=3)
+        for _, r in m_df.iterrows():
+            ax.text(i + 0.08, r["roc_auc"], f"{r['source']} (n={int(r['n_cohort'])}, {r['roc_auc']:.3f})", fontsize=7.8, va="center")
+    ax.set_xticks(range(len(dup_models)), dup_models)
+    ax.set_xlim(-0.4, max(1.0, len(dup_models) + 0.8))
+    ax.set_ylim(0.8, 0.96)
+    ax.set_ylabel("Held-out ROC-AUC")
+    ax.set_title("26. Cross-summary ROC-AUC consistency for shared models", loc="left")
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig26_cross_summary_consistency.png")
+    plt.close(fig)
+
+
+def fig27_delta_auc_volcano(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_models.drop_duplicates(subset=["source", "comparison", "paired_delta_auc", "paired_p_value"]).dropna(subset=["paired_delta_auc", "paired_p_value"]).copy()
+    sub["neg_log10_p"] = -np.log10(np.clip(sub["paired_p_value"].astype(float), 1e-12, 1.0))
+    sub.to_csv(csv_dir / "fig27_delta_auc_volcano.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.6, 4.2))
+    ax.scatter(sub["paired_delta_auc"], sub["neg_log10_p"], color=PURPLE, s=70)
+    ax.axvline(0, color=AXIS, lw=1, ls="--")
+    ax.axhline(-math.log10(0.05), color=ORANGE, lw=1, ls=":", label="p=0.05")
+    for _, r in sub.iterrows():
+        ax.text(r["paired_delta_auc"] + 0.004, r["neg_log10_p"], r["comparison"], fontsize=7.5, va="center")
+    ax.set_xlabel("Paired Delta ROC-AUC")
+    ax.set_ylabel("-log10(p-value)")
+    ax.set_title("27. Paired Delta AUC vs statistical significance (-log10 p)", loc="left")
+    ax.legend(frameon=False)
+    ax.grid(color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig27_delta_auc_volcano.png")
+    plt.close(fig)
+
+
+def fig28_study_class_breakdown(df_study: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    sub = df_study.drop_duplicates(subset=["source", "study", "n"]).copy()
+    sub["slice"] = sub["source"] + " | " + sub["study"]
+    sub.to_csv(csv_dir / "fig28_study_class_breakdown.csv", index=False)
+    fig, ax = plt.subplots(figsize=(8.4, 4.4))
+    y = np.arange(len(sub))
+    ax.barh(y, sub["n_ctrl"], color=BLUE, height=0.58, label="Controls (0)")
+    ax.barh(y, sub["n_pat"], left=sub["n_ctrl"], color=ORANGE, height=0.58, label="Patients (1)")
+    ax.set_yticks(y, sub["slice"])
+    ax.set_xlabel("Participants (n)")
+    ax.set_title("28. Control vs patient counts across study summaries", loc="left")
+    ax.legend(frameon=False, loc="lower right")
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig28_study_class_breakdown.png")
+    plt.close(fig)
+
+
+def fig29_modality_robustness_matrix(df_models: pd.DataFrame, df_cross: pd.DataFrame, df_early: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    m_overall = df_models.groupby("model")["roc_auc"].mean()
+    m_cross = df_cross.groupby("model")["roc_auc"].mean()
+    m_early = df_early.groupby("model")["early_roc_auc"].mean()
+    mat = pd.DataFrame({
+        "Overall Held-Out": m_overall,
+        "Cross-Study Mean": m_cross,
+        "Early Sz vs Ctrl": m_early,
+    }).dropna(how="all")
+    mat.to_csv(csv_dir / "fig29_modality_robustness_matrix.csv")
+    fig, ax = plt.subplots(figsize=(7.6, 4.8))
+    im = ax.imshow(mat.to_numpy(), cmap="Blues", vmin=0.4, vmax=0.95, aspect="auto")
+    ax.set_xticks(range(len(mat.columns)), mat.columns)
+    ax.set_yticks(range(len(mat.index)), mat.index)
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            v = mat.iloc[i, j]
+            if pd.notna(v):
+                ax.text(j, i, f"{v:.3f}", ha="center", va="center", fontsize=8.5, color="white" if v > 0.72 else INK)
+    fig.colorbar(im, ax=ax, fraction=0.04, pad=0.03)
+    ax.set_title("29. Robustness matrix: overall, cross-study, and early-illness AUC", loc="left")
+    fig.savefig(out_dir / "fig29_modality_robustness_matrix.png")
+    plt.close(fig)
+
+
+def fig30_motion_confound_vs_auc(df_models: pd.DataFrame, df_demo: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
+    merged = df_models.merge(df_demo, on=["source", "comparison"], how="left").dropna(subset=["motion_rho"])
+    merged = merged.drop_duplicates(subset=["model", "motion_rho", "roc_auc"])
+    merged.to_csv(csv_dir / "fig30_motion_confound_vs_auc.csv", index=False)
+    fig, ax = plt.subplots(figsize=(7.6, 4.2))
+    for _, r in merged.iterrows():
+        col = ORANGE if "fmri" in str(r["model"]) else BLUE
+        ax.scatter(r["motion_rho"], r["roc_auc"], color=col, s=65)
+        ax.text(r["motion_rho"] + 0.006, r["roc_auc"], str(r["model"]), fontsize=8, va="center")
+    ax.axvline(0, color=AXIS, lw=1, ls="--")
+    ax.set_xlabel("Motion-probability Spearman rho")
+    ax.set_ylabel("Held-out ROC-AUC")
+    ax.set_title("30. Head-motion correlation vs held-out ROC-AUC", loc="left")
+    ax.grid(color=GRID, lw=0.8)
+    _style(ax)
+    fig.savefig(out_dir / "fig30_motion_confound_vs_auc.png")
+    plt.close(fig)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Generate all 30 summary comparison figures.")
+    parser.add_argument("--repo-root", type=Path, default=Path("."), help="Repository root path.")
+    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT, help="Output PNG directory.")
+    parser.add_argument("--csv-dir", type=Path, default=DEFAULT_CSV_OUT, help="Output CSV directory.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    out_dir = args.out_dir
+    csv_dir = args.csv_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_dir.mkdir(parents=True, exist_ok=True)
+
+    paths = _discover_summary_paths(args.repo_root)
+    summaries = _load_summaries(paths)
+
+    df_models = _extract_model_rows(summaries)
+    df_cross = _extract_cross_study_rows(summaries)
+    df_early = _extract_early_rows(summaries)
+    df_shuf = _extract_shuffled_rows(summaries)
+    df_demo, df_study, df_ind = _extract_confound_rows(summaries)
+
+    fig01_all_models_auc_forest(df_models, out_dir, csv_dir)
+    fig02_multi_metric_dumbbell(df_models, out_dir, csv_dir)
+    fig03_modality_ablation_bridge(df_models, out_dir, csv_dir)
+    fig04_fmri_representation_chart(df_models, out_dir, csv_dir)
+    fig05_complexity_vs_auc(df_models, out_dir, csv_dir)
+    fig06_paired_delta_auc(df_models, out_dir, csv_dir)
+    fig07_ci_width_comparison(df_models, out_dir, csv_dir)
+    fig08_cross_study_slopegraph(df_cross, out_dir, csv_dir)
+    fig09_cross_vs_pooled_auc(df_models, df_cross, out_dir, csv_dir)
+    fig10_cross_study_f1_vs_auc(df_cross, out_dir, csv_dir)
+    fig11_train_asymmetry_impact(df_cross, out_dir, csv_dir)
+    fig12_tuning_budget_vs_transfer(df_cross, out_dir, csv_dir)
+    fig13_cross_study_ci_strip(df_cross, out_dir, csv_dir)
+    fig14_early_vs_full_auc(df_models, df_early, out_dir, csv_dir)
+    fig15_early_sensitivity_and_prob(df_early, out_dir, csv_dir)
+    fig16_early_bal_acc_f1(df_early, out_dir, csv_dir)
+    fig17_early_sample_context(df_early, out_dir, csv_dir)
+    fig18_shuffled_label_gate(df_shuf, out_dir, csv_dir)
+    fig19_age_motion_correlations(df_demo, out_dir, csv_dir)
+    fig20_cohort_and_qc_exclusions(df_models, out_dir, csv_dir)
+    fig21_study_demographics_balance(df_study, out_dir, csv_dir)
+    fig22_indicator_heatmap(df_ind, out_dir, csv_dir)
+    fig23_cobre_vs_bgs_indicators(df_ind, out_dir, csv_dir)
+    fig24_patient_confound_availability(summaries, out_dir, csv_dir)
+    fig25_split_hash_coverage(df_models, out_dir, csv_dir)
+    fig26_cross_summary_consistency(df_models, out_dir, csv_dir)
+    fig27_delta_auc_volcano(df_models, out_dir, csv_dir)
+    fig28_study_class_breakdown(df_study, out_dir, csv_dir)
+    fig29_modality_robustness_matrix(df_models, df_cross, df_early, out_dir, csv_dir)
+    fig30_motion_confound_vs_auc(df_models, df_demo, out_dir, csv_dir)
+
+    print(f"Generated 30 summary comparison figures in {out_dir} and CSVs in {csv_dir}")
+
+
+if __name__ == "__main__":
+    main()
