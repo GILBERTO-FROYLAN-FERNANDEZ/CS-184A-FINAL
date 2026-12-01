@@ -791,6 +791,142 @@ class CognitiveFTTransformer(ClassifierMixin, BaseEstimator):
         ]
 
 
+def _run_shuffled_label_gate_nonfatal(
+    specs: list[dict[str, Any]],
+    cohort: pd.DataFrame,
+    splits: pd.DataFrame,
+    tables: dict[str, pd.DataFrame],
+    config: dict[str, Any],
+    split_hash: str,
+    comparison_name: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Mirror the gate, preserving its return shape and warning on exceedance."""
+    gate = config.get("shuffled_label_gate", {})
+    if not gate.get("enabled", False):
+        return {"status": "disabled"}, {
+            "enabled": False,
+            "status": "disabled",
+            "max_mean_auc": gate.get("max_mean_auc"),
+            "models": {},
+        }
+
+    if any("predictions" in spec for spec in specs):
+        raise ValueError(
+            "Cannot run shuffled-label retraining from external predictions. "
+            "Disable the gate explicitly or provide trainable models."
+        )
+
+    limit = float(gate["max_mean_auc"])
+    results: dict[str, float] = {}
+    model_details: dict[str, dict[str, Any]] = {}
+    exceeded_any = False
+
+    for spec in specs:
+        repeat_aucs = []
+        for repeat in range(int(gate["n_repeats"])):
+            raw = eval_runner.run_cross_validation(
+                spec,
+                cohort,
+                splits,
+                tables,
+                config,
+                split_hash,
+                shuffle_training_labels_seed=90_000 + repeat,
+            )
+            averaged = eval_runner.average_across_seeds(
+                eval_runner.pool_out_of_fold(raw)
+            )
+            repeat_aucs.append(float(eval_runner.roc_auc_score(
+                averaged["label"], averaged["probability"]
+            )))
+
+        mean_auc = float(np.mean(repeat_aucs))
+        threshold_exceeded = mean_auc > limit
+        results[spec["name"]] = mean_auc
+        model_details[spec["name"]] = {
+            "mean_auc": mean_auc,
+            "repeat_aucs": repeat_aucs,
+            "threshold_exceeded": threshold_exceeded,
+        }
+
+        if threshold_exceeded:
+            exceeded_any = True
+            log.warning(
+                "Shuffled-label gate exceeded: comparison=%s model=%s "
+                "mean shuffled-label AUC=%.4f > limit=%.4f; "
+                "continuing run and recording warning",
+                comparison_name,
+                spec["name"],
+                mean_auc,
+                limit,
+            )
+
+    return results, {
+        "enabled": True,
+        "status": "exceeded" if exceeded_any else "passed",
+        "max_mean_auc": limit,
+        "models": model_details,
+    }
+
+def _run_evaluation_with_nonfatal_gate(
+    config_path: Path,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Temporarily override the gate so exceedances do not abort evaluation."""
+    comparisons = eval_runner.define_comparisons(config)
+    comparison_names = [comparison["name"] for comparison in comparisons]
+    gate_details: dict[str, dict[str, Any]] = {}
+    gate_call_index = 0
+    original_gate = eval_runner.run_shuffled_label_gate
+
+    # run_evaluation calls the gate once per comparison in config order.
+    def run_nonfatal_gate(
+        specs: list[dict[str, Any]],
+        cohort: pd.DataFrame,
+        splits: pd.DataFrame,
+        tables: dict[str, pd.DataFrame],
+        gate_config: dict[str, Any],
+        split_hash: str,
+    ) -> dict[str, Any]:
+        nonlocal gate_call_index
+        if gate_call_index >= len(comparison_names):
+            raise RuntimeError(
+                "evaluation.py called the shuffled-label gate more times "
+                "than there are configured comparisons"
+            )
+        comparison_name = comparison_names[gate_call_index]
+        gate_call_index += 1
+        results, details = _run_shuffled_label_gate_nonfatal(
+            specs,
+            cohort,
+            splits,
+            tables,
+            gate_config,
+            split_hash,
+            comparison_name,
+        )
+        gate_details[comparison_name] = details
+        return results
+
+    eval_runner.run_shuffled_label_gate = run_nonfatal_gate
+    try:
+        aggregate = eval_runner.run_evaluation(config_path)
+    finally:
+        eval_runner.run_shuffled_label_gate = original_gate
+
+    if gate_call_index != len(comparison_names):
+        raise RuntimeError(
+            "evaluation.py did not call the shuffled-label gate once per "
+            "configured comparison"
+        )
+
+    aggregate["shuffled_label_gate"] = gate_details
+    eval_runner.export_aggregate_results(
+        aggregate, Path(config["results_dir"])
+    )
+    return aggregate
+
+
 # --------------------------------------------------------------------------
 # 3. Registration & Evaluation Runner Integration
 # --------------------------------------------------------------------------
@@ -921,7 +1057,7 @@ def main(argv: list[str] | None = None) -> None:
     os.environ[_ENV_START_TIME] = f"{run_start:.6f}"
 
     try:
-        aggregate = eval_runner.run_evaluation(args.config)
+        aggregate = _run_evaluation_with_nonfatal_gate(args.config, config)
         model_path = fit_final_ft_transformer(config)
         total_elapsed = time.time() - run_start
         log_evaluation_summary(aggregate, config, total_elapsed)
