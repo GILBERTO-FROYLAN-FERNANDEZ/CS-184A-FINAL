@@ -167,3 +167,22 @@ class BrainNetworkTransformer(ClassifierMixin, BaseEstimator):
 
     def predict(self, X):
         return self.classes_[(self.predict_proba(X)[:, 1] >= 0.5).astype(int)]
+
+    # -- saving (joblib/pickle) ------------------------------------------------
+    # The network class is built inside _module(), which pickle can't reference, so
+    # save only its weights and rebuild the network from the hyperparameters on load.
+    def __getstate__(self):
+        state = super().__getstate__()
+        if "model_" in state:
+            state = dict(state)
+            state["model_"] = {k: v.detach().cpu() for k, v in state["model_"].state_dict().items()}
+        return state
+
+    def __setstate__(self, state):
+        weights = state.get("model_")
+        super().__setstate__(state)
+        if isinstance(weights, dict):
+            model = _module(self.n_nodes, self.d_model, self.n_heads, self.n_layers,
+                            self.n_clusters, self.dropout)
+            model.load_state_dict(weights)
+            self.model_ = model.eval()
