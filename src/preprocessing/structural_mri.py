@@ -13,6 +13,22 @@ differences while preserving age, sex, and diagnosis effects.
 
 Return a subject-level feature table containing approximately
 100 regional structural measurements.
+
+Execute the follow commands:
+    (Skip step 1 if DICOM files have already been converted to NIfTI)
+1. python3 src/preprocessing/structural_mri.py --input DATA_SOURCE --output OUTPUT_LOCATION --stage convert
+
+2. source /Applications/FastSurfer2.7.0.dev0/macos_setup_fastsurfer.sh &&
+  ./.venv/bin/python src/preprocessing/structural_mri.py \
+    --input "/Volumes/T7 Shield/TReNDS-scans/batch-1" \
+    --output data/output \
+    --fastsurfer-ouput $HOME/structural_fastsurfer \
+    --stage extract \
+    --fs-license license.txt \
+    --fastsurfer /Applications/FastSurfer2.7.0.dev0/run_fastsurfer.sh
+
+    Note: The FastSurfer output will be written locally so that the
+            path is parsed correctly
 """
 
 from __future__ import annotations
@@ -64,6 +80,7 @@ def discover_scans(root: Path, only: list[str]) -> list[Scan]:
     sessions = defaultdict(list)
     missing = []
     for scan_data_folder in root.iterdir():
+        print(f"Starting to check {scan_data_folder}\n")
         base = scan_data_folder / "human/dicom/triotim/vcalhoun/cobre_07325"
         if not base.is_dir():
             continue
@@ -90,7 +107,8 @@ def discover_scans(root: Path, only: list[str]) -> list[Scan]:
                     continue
                 (rms if match[2] else raw).append(path)
         if len(rms) > 1:
-            raise ValueError(f"{patient}/{session}: multiple RMS acquisitions: {rms}")
+            print(f"{patient}/{session}: multiple RMS acquisitions: {rms}")
+            rms = rms[:1]
         if not rms and not raw:
             print(f"{patient}/{session}: no matching T1 directory", file=sys.stderr)
             continue
@@ -104,6 +122,7 @@ def discover_scans(root: Path, only: list[str]) -> list[Scan]:
 
 
 def run_command(command: list[str | Path]) -> None:
+    """ Shell executes"""
     executable = str(command[0])
     if shutil.which(executable) is None:
         raise ValueError(f"Executable unavailable: {executable}")
@@ -128,7 +147,11 @@ def echo_time(path: Path) -> float:
 
 
 def combine_echoes(volumes: list[Path], output: Path, mri_concat: str) -> None:
-    """Validate the five echo volumes and compute their voxelwise RMS."""
+    """
+        Validate the five echo volumes and compute their voxelwise RMS.
+        For special case of patients with out a mprage_rms
+    """
+
     import numpy as np
 
     if len(volumes) != 5:
@@ -161,6 +184,7 @@ def convert_scan(scan: Scan, root: Path, output: Path, args) -> Path:
         image_geometry(t1)
         return t1
 
+    # Compile a session of DICOM files to a NIfTI file
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{scan.session}-", dir=destination.parent) as tmp:
         work = Path(tmp) / "session"
@@ -247,7 +271,7 @@ def write_csv(frame, path: Path) -> None:
         staged.replace(path)
 
 
-def process_scans(args, scans: list[Scan], output: Path) -> None:
+def process_scans(args, scans: list[Scan], output: Path, fastsurfer_output: Path) -> None:
     root = args.input.resolve()
     rows, failed = [], 0
     for scan in scans:
@@ -257,7 +281,7 @@ def process_scans(args, scans: list[Scan], output: Path) -> None:
 
             print(f"Successfully processed  {scan.location}\n", flush=True)
             if args.stage != "convert":
-                features = run_fastsurfer(t1, scan, output / "fastsurfer", args)
+                features = run_fastsurfer(t1, scan, fastsurfer_output, args)
                 rows.append({
                     "study": args.study,
                     "patient_id": scan.patient,
@@ -269,7 +293,7 @@ def process_scans(args, scans: list[Scan], output: Path) -> None:
                     **features,
                 })
         except (OSError, ValueError, IndexError, subprocess.CalledProcessError) as error:
-            print(f"{scan.location}: {error}", file=sys.stderr)
+            print(f"{scan.location} Error: {error}", file=sys.stderr)
             failed += 1
     if failed:
         raise ValueError(f"{failed}/{len(scans)} scans failed. Completed scan folders can be reused.")
@@ -399,6 +423,7 @@ def parse_args():
     parser.add_argument("--mri-concat", default="mri_concat")
     parser.add_argument("--fastsurfer", default="run_fastsurfer.sh",
                         help="executable or path to run_fastsurfer.sh")
+    parser.add_argument("--fastsurfer-output", type=Path, default=Path("$HOME/structural_fastsurfer"))
     parser.add_argument("--fs-license", type=Path)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--threads", type=int, default=4)
@@ -417,6 +442,7 @@ def parse_args():
 def main() -> None:
     args = parse_args()
     output = args.output.resolve()
+    fastsurfer_output = args.fastsurfer_output.resolve()
     if args.stage != "harmonize":
         scans = discover_scans(args.input.resolve(), args.subject)
         if args.stage == "discover":
@@ -424,9 +450,9 @@ def main() -> None:
                 print(f"{scan.location}: {'RMS' if scan.combined else 'raw echoes'}")
             print(f"Found {len(scans)} patient sessions")
             return
-        process_scans(args, scans, output)
+        process_scans(args, scans, output, fastsurfer_output)
     if args.stage in {"all", "harmonize"}:
-        cohort = load_cohort([output / "raw_features.csv", *args.additional_features],
+        cohort = load_cohort([output / "raw_features_subset.csv", *args.additional_features],
                              args.metadata)
         destination = args.combat_output or (output / "combat")
         save_harmonized(cohort, destination.resolve())
