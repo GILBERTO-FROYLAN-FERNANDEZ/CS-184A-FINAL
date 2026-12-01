@@ -10,6 +10,31 @@ fallback to `evaluation_summary*.json` in the current directory for standalone
 inspection), writes PNG figures to `results/figures/summary_comparison/`, and
 exports aggregate, ID-free CSV summaries to `data/private/summary_comparison_figures/`.
 
+Includes:
+- Cross-Modality & Model Benchmarks (Figures 1–7): Held-out ROC-AUC forest
+  plot, multi-metric spread (ROC-AUC, balanced_accuracy, F1), modality
+  ablation bridge (lr_fmri, lr_cognition, lr_cognition_fmri), resting-state
+  fMRI representation comparisons (lr_fmri, xgb_fmri, lr_fmri_edges,
+  bnt_fmri), complexity vs. discrimination, paired delta-AUC comparisons, and
+  95% bootstrap CI width analysis.
+- Cross-Study Generalization & Transfer (Figures 8–13): Bidirectional
+  cross-study slopegraph (COBRE_to_BrainGluSchi vs. BrainGluSchi_to_COBRE),
+  pooled vs. cross-study AUC comparison, cross-study F1 vs. ROC-AUC,
+  training cohort asymmetry, inner tuning budget vs. transfer performance,
+  and cross-study CI strips across test sample sizes.
+- Early-Illness Subgroup Analysis (Figures 14–17): Early-illness ROC-AUC vs.
+  overall cohort AUC, early sensitivity vs. mean predicted probability, early
+  balanced accuracy and F1, and early-illness vs. control sample counts.
+- Confounds, QC Exclusions & Leakage Diagnostics (Figures 18–25):
+  Shuffled-label ROC-AUC against the 0.55 diagnostic gate, age and
+  head-motion Spearman correlations, cohort vs. QC/missingness exclusions,
+  study-level class and age balance, cognitive missing-indicator flag heatmaps
+  and COBRE vs. BrainGluSchi shifts, patient-only confound availability
+  (medication, illness_duration), and split_hash cohort coverage.
+- Cross-Summary Consistency & Synthesis (Figures 26–30): Cross-summary
+  ROC-AUC consistency for shared models, paired delta-AUC vs. -log10(p)
+  volcano plot, study control/patient counts, overall/cross-study/early-illness
+  robustness matrix, and head-motion correlation vs. held-out ROC-AUC.
 
 """
 
