@@ -1,34 +1,44 @@
 """
-Preprocess structural MRI (sMRI) data from COBRE and BrainGluSchi.
+Preprocess structural MRI (T1) from COBRE and BrainGluSchi into one feature table.
 
-Convert DICOM scans to NIfTI using dcm2niix. Use COBRE's combined T1
-scans and combine BrainGluSchi's five echoes where necessary.
+Pipeline (one T1 per labeled person):
+1. discover  Find T1 series in the extracted scan folders of both studies
+             (data/cobre_mri/scan_data*/, data/braingluschi_mri/scan_data*/).
+             COBRE:        .../vcalhoun/cobre_07325/<ID>/Session_<n>/mprage_5e[_RMS]_<series>
+             BrainGluSchi: .../jbustillo/braingluschi_20542/<ID>/<number>_visit<n>/mprage_5e_<series>
+             Keep controls and schizophrenia only, the earliest session, and one
+             ID per person (people.csv maps the 108 people who have two IDs).
+2. convert   DICOM -> NIfTI with dcm2niix. Use the scanner's RMS image when there is
+             one (COBRE mprage_5e_RMS); otherwise combine the five echoes by
+             voxelwise root-mean-square (numpy, so FreeSurfer is not needed).
+3. extract   Run FastSurfer (segmentation + surfaces) and read regional volumes
+             (aseg), DKT cortical volume and thickness per hemisphere, and eTIV.
+4. export    Write data/features/structure.csv (Anonymized ID, study, mri_* features)
+             for src/evaluation/evaluation.py, plus a QC table under data/structural/.
 
-Extract regional brain volumes using FastSurfer. 
+No harmonization (ComBat) is applied here. Fitting ComBat on all people at once, with
+diagnosis as a covariate, uses test-set people and labels; evaluation.py refuses
+harmonized inputs until a train-only policy exists. Study differences are handled by
+the evaluation instead (stratified folds, cross-study transfer tests).
 
-Cortical thickness measurements needs to be added
+Examples:
+    # list the scans that would be processed (fast, no tools needed)
+    python -m src.preprocessing.structural_mri --stage discover
 
-Apply ComBat harmonization to reduce study-related
-differences while preserving age, sex, and diagnosis effects.
+    # DICOM -> NIfTI only (works on Windows; dcm2niix ships with the pip package)
+    python -m src.preprocessing.structural_mri --stage convert
 
-Return a subject-level feature table containing approximately
-100 regional structural measurements.
+    # FastSurfer (macOS/Linux, or Linux inside WSL / Docker), then export
+    source /Applications/FastSurfer2.7.0.dev0/macos_setup_fastsurfer.sh &&
+    ./.venv/bin/python -m src.preprocessing.structural_mri \\
+        --stage all \\
+        --fs-license license.txt \\
+        --fastsurfer /Applications/FastSurfer2.7.0.dev0/run_fastsurfer.sh
 
-Execute the follow commands:
-    (Skip step 1 if DICOM files have already been converted to NIfTI)
-1. python3 src/preprocessing/structural_mri.py --input DATA_SOURCE --output OUTPUT_LOCATION --stage convert
+    # rebuild structure.csv from finished FastSurfer folders (e.g. copied from another machine)
+    python -m src.preprocessing.structural_mri --stage export
 
-2. source /Applications/FastSurfer2.7.0.dev0/macos_setup_fastsurfer.sh &&
-  ./.venv/bin/python src/preprocessing/structural_mri.py \
-    --input "/Volumes/T7 Shield/TReNDS-scans/batch-1" \
-    --output data/output \
-    --fastsurfer-ouput $HOME/structural_fastsurfer \
-    --stage extract \
-    --fs-license license.txt \
-    --fastsurfer /Applications/FastSurfer2.7.0.dev0/run_fastsurfer.sh
-
-    Note: The FastSurfer output will be written locally so that the
-            path is parsed correctly
+Finished subjects are skipped on rerun, so an interrupted run can be resumed.
 """
 
 from __future__ import annotations
@@ -36,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -45,84 +56,146 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-SESSION = re.compile(r"Session_([0-9]+)")
-SERIES = re.compile(
-    r"(?:[0-9]+[ _-]+)?(mprag(?:e_5e|_te))(_RMS)?(?:[ _-]+[0-9]+)?",
-    re.IGNORECASE,
-)
-ORIGIN = ("study", "patient_id", "session", "scan_archive", "t1_source")
-SAFE_COMPONENT = re.compile(r"[A-Za-z0-9_-]+")
-KEY = ["study", "patient_id"]
+ID_COL = "Anonymized ID"
+# study -> (folder under data/, project folder inside each scan_data* archive)
+STUDIES = {
+    "COBRE": ("cobre_mri", "cobre_07325"),
+    "BrainGluSchi": ("braingluschi_mri", "braingluschi_20542"),
+}
+SESSION_NUMBER = re.compile(r"(?:Session_|visit)(\d+)$", re.IGNORECASE)
+SERIES = re.compile(r"mprage_5e(_RMS)?_(\d+)", re.IGNORECASE)
+N_ECHOES = 5
+# Some downloaded DICOMs are header-only (no pixel data); dcm2niix fails on a series
+# that contains them. Files smaller than this fraction of the median are skipped.
+FULL_FILE_FRACTION = 0.5
 
 
 @dataclass(frozen=True)
 class Scan:
+    study: str
     patient: str
     session: str
-    sources: tuple[Path, ...]
-    combined: bool
+    source: Path          # one DICOM series folder
+    combined: bool        # True: scanner RMS image; False: five echoes to combine
 
     @property
     def location(self) -> Path:
-        return Path(self.patient) / self.session
+        return Path(self.study) / self.patient / self.session
 
     def provenance(self, root: Path) -> dict:
         return {
             "combined_in_scanner": self.combined,
-            "source_folders": [str(path.relative_to(root)) for path in self.sources],
+            "source_folder": self.source.relative_to(root).as_posix(),
         }
 
 
-def discover_scans(root: Path, only: list[str]) -> list[Scan]:
-    """Find T1 acquisitions in all numbered archives, grouped by patient/session."""
+class Paths:
+    def __init__(self, data_dir: Path, fastsurfer_dir: Path | None = None):
+        self.data = data_dir
+        self.work = data_dir / "structural"
+        self.nifti = self.work / "nifti"
+        self.fastsurfer = fastsurfer_dir or (self.work / "fastsurfer")
+        self.scan_list = self.work / "scan_list.csv"
+        self.qc = self.work / "qc_summary.csv"
+        self.people = data_dir / "features" / "people.csv"
+        self.features = data_dir / "features" / "structure.csv"
 
-    """Get a dict of (patientID, SessionNumber) -> sessionPath"""
-    sessions = defaultdict(list)
-    missing = []
-    for scan_data_folder in root.iterdir():
-        print(f"Starting to check {scan_data_folder}\n")
-        base = scan_data_folder / "human/dicom/triotim/vcalhoun/cobre_07325"
-        if not base.is_dir():
-            continue
-        for patient in base.iterdir():
-            if only and patient.name not in only:
-                continue
-            for session in sorted(patient.iterdir()):
-                if session.is_dir() and SESSION.fullmatch(session.name):
-                    sessions[patient.name, session.name].append(session)
-    # if missing:
-    #     print("Archive paths missing: " + ", ".join(missing), file=sys.stderr)
-    
-    # Create list of file paths to mprage folders with note if it's a rms or not
+
+# --------------------------------------------------------------------------
+# 1. Discover
+# --------------------------------------------------------------------------
+def _session_order(session: str) -> int:
+    match = SESSION_NUMBER.search(session)
+    return int(match.group(1)) if match else 10**6   # unnumbered sessions last
+
+
+def full_dicoms(folder: Path) -> list[Path]:
+    """DICOM files that carry pixel data (header-only files dropped)."""
+    files = [f for f in folder.iterdir() if f.is_file()]
+    if not files:
+        return []
+    sizes = sorted(f.stat().st_size for f in files)
+    median = sizes[len(sizes) // 2]
+    return sorted(f for f in files if f.stat().st_size >= FULL_FILE_FRACTION * median)
+
+
+def discover_scans(data_dir: Path) -> list[Scan]:
+    """Every T1 session in both studies: one series per session (RMS preferred)."""
+    candidates: dict[tuple[str, str, str], list[Path]] = defaultdict(list)
+    for study, (folder, project) in STUDIES.items():
+        archives = sorted((data_dir / folder).glob("scan_data*/"))
+        zips = sorted((data_dir / folder).glob("scan_data*.zip"))
+        unextracted = [z.name for z in zips if not z.with_suffix("").is_dir()]
+        if unextracted:
+            print(f"{study}: not extracted, skipped: {', '.join(unextracted)}", file=sys.stderr)
+        for archive in archives:
+            for base in archive.glob(f"human/dicom/triotim/*/{project}"):
+                for series in base.glob("*/*/mprage_5e*"):
+                    if series.is_dir() and SERIES.fullmatch(series.name):
+                        patient, session = series.parent.parent.name, series.parent.name
+                        candidates[study, patient, session].append(series)
+
     scans = []
-    for (patient, session), folders in sorted(sessions.items()):
-        rms, raw = [], []
-        for folder in folders:
-            for path in sorted(folder.rglob("*")):
-                match = SERIES.fullmatch(path.name) # Check if path is to a mprage file
-                if not match or not path.is_dir():
-                    continue
-                ancestors = path.relative_to(folder).parts[:-1]
-                if any(SERIES.fullmatch(name) for name in ancestors):
-                    continue
-                (rms if match[2] else raw).append(path)
-        if len(rms) > 1:
-            print(f"{patient}/{session}: multiple RMS acquisitions: {rms}")
-            rms = rms[:1]
-        if not rms and not raw:
-            print(f"{patient}/{session}: no matching T1 directory", file=sys.stderr)
-            continue
-        scans.append(Scan(patient, session, tuple(rms or raw), bool(rms)))
-    unseen = set(only) - {scan.patient for scan in scans}
-    if unseen:
-        raise ValueError(f"No matching T1 scans for {', '.join(sorted(unseen))}")
+    for (study, patient, session), folders in sorted(candidates.items()):
+        parsed = {f: SERIES.fullmatch(f.name) for f in folders}
+        rms = [f for f, m in parsed.items() if m and m[1]]
+        pool = rms or folders
+        # Repeated acquisitions: the most usable files, then the earliest series.
+        best = min(pool, key=lambda f: (-len(full_dicoms(f)), int(parsed[f][2])))
+        scans.append(Scan(study, patient, session, best, bool(rms)))
     if not scans:
-        raise ValueError(f"No matching T1 scans under {root.resolve()}")
+        raise ValueError(f"No T1 series found under {data_dir.resolve()}")
     return scans
 
 
+def select_scans(scans: list[Scan], paths: Paths) -> list[Scan]:
+    """One scan per labeled person: earliest session, and the person's primary ID."""
+    import pandas as pd
+    from src.preprocessing.people import load_demographic_info
+
+    if not paths.people.is_file():
+        raise FileNotFoundError(f"{paths.people} not found; run `python -m src.preprocessing.people` first")
+    people = pd.read_csv(paths.people, dtype=str)
+    primary = dict(zip(people[ID_COL], people["primary_id"]))
+    labels = load_demographic_info(paths.data)["label"]
+
+    labeled = [s for s in scans if s.patient in labels.index and labels[s.patient] in (0, 1)]
+    first: dict[str, Scan] = {}
+    for scan in sorted(labeled, key=lambda s: (s.patient, _session_order(s.session), s.session)):
+        first.setdefault(scan.patient, scan)
+    by_person: dict[str, Scan] = {}
+    # Prefer the scan stored under the primary ID; else the other ID's scan.
+    for scan in sorted(first.values(), key=lambda s: primary.get(s.patient, s.patient) != s.patient):
+        by_person.setdefault(primary.get(scan.patient, scan.patient), scan)
+    return sorted(by_person.values(), key=lambda s: (s.study, s.patient))
+
+
+def write_scan_list(scans: list[Scan], paths: Paths) -> None:
+    import pandas as pd
+
+    frame = pd.DataFrame([{
+        ID_COL: s.patient, "study": s.study, "session": s.session,
+        "t1_source": "scanner_rms" if s.combined else "five_echo_rms",
+        "series": s.source.relative_to(paths.data).as_posix(),
+    } for s in scans])
+    write_csv(frame, paths.scan_list)
+
+
+# --------------------------------------------------------------------------
+# 2. Convert
+# --------------------------------------------------------------------------
+def find_dcm2niix(explicit: str | None) -> str:
+    for candidate in (explicit, "dcm2niix"):
+        found = shutil.which(candidate) if candidate else None
+        if found:
+            return found
+    local = Path(sys.executable).parent / ("dcm2niix.exe" if os.name == "nt" else "dcm2niix")
+    if local.is_file():
+        return str(local)
+    raise ValueError("dcm2niix not found (pip install dcm2niix inside the venv)")
+
+
 def run_command(command: list[str | Path]) -> None:
-    """ Shell executes"""
     executable = str(command[0])
     if shutil.which(executable) is None:
         raise ValueError(f"Executable unavailable: {executable}")
@@ -146,16 +219,17 @@ def echo_time(path: Path) -> float:
     return float(value)
 
 
-def combine_echoes(volumes: list[Path], output: Path, mri_concat: str) -> None:
-    """
-        Validate the five echo volumes and compute their voxelwise RMS.
-        For special case of patients with out a mprage_rms
-    """
+def combine_echoes(volumes: list[Path], output: Path) -> None:
+    """Validate the five echo volumes and write their voxelwise RMS.
 
+    Same result as FreeSurfer's `mri_concat --rms`, which COBRE's scanner RMS
+    image also matches, but without needing FreeSurfer installed.
+    """
+    import nibabel as nib
     import numpy as np
 
-    if len(volumes) != 5:
-        raise ValueError(f"Expected five echo volumes, found {len(volumes)}")
+    if len(volumes) != N_ECHOES:
+        raise ValueError(f"Expected {N_ECHOES} echo volumes, found {len(volumes)}")
     echoes = sorted((echo_time(path), path) for path in volumes)
     if any(math.isclose(a[0], b[0], rel_tol=0, abs_tol=1e-7)
            for a, b in zip(echoes, echoes[1:])):
@@ -163,39 +237,39 @@ def combine_echoes(volumes: list[Path], output: Path, mri_concat: str) -> None:
     shape, affine = image_geometry(echoes[0][1])
     for _, path in echoes[1:]:
         other_shape, other_affine = image_geometry(path)
-        if other_shape != shape or not np.allclose(
-            affine, other_affine, rtol=0, atol=1e-3
-        ):
+        if other_shape != shape or not np.allclose(affine, other_affine, rtol=0, atol=1e-3):
             raise ValueError(f"Echo grids disagree: {echoes[0][1]} and {path}")
-    run_command([mri_concat, *[path for _, path in echoes], "--rms", "--o", output])
+    data = [np.asarray(nib.load(path).dataobj, dtype=np.float64) for _, path in echoes]
+    rms = np.sqrt(np.mean(np.square(data), axis=0)).astype(np.float32)
+    nib.save(nib.Nifti1Image(rms, affine), output)
     image_geometry(output)
 
-def convert_scan(scan: Scan, root: Path, output: Path, args) -> Path:
-    """Publish a complete subject/session folder only after conversion succeeds."""
-    destination = output / scan.location
-    t1 = destination / "T1w.nii.gz"
-    provenance = scan.provenance(root)
 
-    # Return if destination already exists
+def convert_scan(scan: Scan, paths: Paths, dcm2niix: str) -> Path:
+    """Publish a complete subject/session folder only after conversion succeeds."""
+    destination = paths.nifti / scan.location
+    t1 = destination / "T1w.nii.gz"
+    provenance = scan.provenance(paths.data)
+
     if destination.exists():
         marker = json.loads((destination / "source.json").read_text())
         if marker != provenance:
-            raise ValueError(f"Scan sources changed for {destination}; use a fresh output")
+            raise ValueError(f"Scan sources changed for {destination}; delete it to redo")
         image_geometry(t1)
         return t1
 
-    # Compile a session of DICOM files to a NIfTI file
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{scan.session}-", dir=destination.parent) as tmp:
         work = Path(tmp) / "session"
-        volumes = []
-        for index, source in enumerate(scan.sources, start=1):
-            converted = work / "converted" / f"series-{index:02}"
-            converted.mkdir(parents=True)
-            run_command([args.dcm2niix, "-g", "i", "-q", "n", "-d", "9",
-                         "-z", "y", "-b", "y", "-ba", "y", "-m", "n",
-                         "-f", "%p_%s_%e", "-o", converted, source])
-            volumes.extend(sorted(converted.glob("*.nii.gz")))
+        converted, dicom = work / "converted", Path(tmp) / "dicom"
+        converted.mkdir(parents=True)
+        dicom.mkdir()
+        for file in full_dicoms(scan.source):
+            shutil.copy2(file, dicom / file.name)
+        run_command([dcm2niix, "-g", "i", "-q", "n", "-d", "9",
+                     "-z", "y", "-b", "y", "-ba", "y", "-m", "n",
+                     "-f", "%p_%s_%e", "-o", converted, dicom])
+        volumes = sorted(converted.glob("*.nii.gz"))
         if scan.combined:
             if len(volumes) != 1:
                 raise ValueError(f"Expected one scanner RMS volume, found {len(volumes)}")
@@ -204,14 +278,17 @@ def convert_scan(scan: Scan, root: Path, output: Path, args) -> Path:
             if sidecar.is_file():
                 sidecar.rename(work / "T1w.json")
             volumes[0].rename(work / "T1w.nii.gz")
-            shutil.rmtree(work / "converted")
         else:
-            combine_echoes(volumes, work / "T1w.nii.gz", args.mri_concat)
+            combine_echoes(volumes, work / "T1w.nii.gz")
+        shutil.rmtree(converted)
         (work / "source.json").write_text(json.dumps(provenance, indent=2) + "\n")
         work.rename(destination)
     return t1
 
 
+# --------------------------------------------------------------------------
+# 3. Extract (FastSurfer)
+# --------------------------------------------------------------------------
 def read_stats(path: Path, name: str, measures: dict[str, str], prefix: str) -> dict:
     columns = None
     values = {}
@@ -234,9 +311,19 @@ def read_stats(path: Path, name: str, measures: dict[str, str], prefix: str) -> 
         raise ValueError(f"No regional statistics in {path}")
     return values
 
+
+def read_etiv(path: Path) -> float:
+    """Estimated total intracranial volume from the aseg.stats header."""
+    for line in path.read_text().splitlines():
+        if line.startswith("# Measure EstimatedTotalIntraCranialVol"):
+            return float(line.split(",")[3])
+    raise ValueError(f"{path}: no EstimatedTotalIntraCranialVol measure")
+
+
 def extract_features(stats: Path) -> dict:
     values = read_stats(stats / "aseg.stats", "StructName",
                         {"Volume_mm3": "volume_mm3"}, "aseg")
+    values["mri_eTIV_mm3"] = read_etiv(stats / "aseg.stats")
     for hemi in ("lh", "rh"):
         values.update(read_stats(stats / f"{hemi}.aparc.DKTatlas.mapped.stats",
                                  "StructName",
@@ -244,9 +331,10 @@ def extract_features(stats: Path) -> dict:
                                  hemi))
     return values
 
-def run_fastsurfer(t1: Path, scan: Scan, output: Path, args) -> dict:
+
+def run_fastsurfer(t1: Path, scan: Scan, paths: Paths, args) -> dict:
     """Run segmentation and surfaces, then return a flat regional feature row."""
-    destination = output / scan.location
+    destination = paths.fastsurfer / scan.location
     if destination.exists():
         return extract_features(destination / "stats")
     if not args.fs_license or not args.fs_license.is_file():
@@ -255,7 +343,7 @@ def run_fastsurfer(t1: Path, scan: Scan, output: Path, args) -> dict:
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{scan.session}-", dir=destination.parent) as tmp:
         subject = Path(tmp) / scan.session
-        run_command([args.fastsurfer, "--t1", t1, "--sid", scan.session, "--sd", tmp,
+        run_command([args.fastsurfer, "--t1", t1.resolve(), "--sid", scan.session, "--sd", tmp,
                      "--fs_license", args.fs_license.resolve(), "--device", args.device,
                      "--threads", str(args.threads)])
         features = extract_features(subject / "stats")
@@ -263,6 +351,9 @@ def run_fastsurfer(t1: Path, scan: Scan, output: Path, args) -> dict:
     return features
 
 
+# --------------------------------------------------------------------------
+# 4. Export
+# --------------------------------------------------------------------------
 def write_csv(frame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".csv-", dir=path.parent) as tmp:
@@ -271,191 +362,109 @@ def write_csv(frame, path: Path) -> None:
         staged.replace(path)
 
 
-def process_scans(args, scans: list[Scan], output: Path, fastsurfer_output: Path) -> None:
-    root = args.input.resolve()
-    rows, failed = [], 0
-    for scan in scans:
-        print(f"Processing {scan.location}", flush=True)
-        try:
-            t1 = convert_scan(scan, root, output / "nifti", args)
+def export_features(scans: list[Scan], paths: Paths, statuses: dict[Path, str]) -> None:
+    """structure.csv for evaluation.py: Anonymized ID, study, then mri_* features only."""
+    import pandas as pd
 
-            print(f"Successfully processed  {scan.location}\n", flush=True)
+    rows, qc = [], []
+    for scan in scans:
+        stats = paths.fastsurfer / scan.location / "stats"
+        status = statuses.get(scan.location)
+        if stats.is_dir():
+            try:
+                rows.append({ID_COL: scan.patient, "study": scan.study, **extract_features(stats)})
+                status = "ok"
+            except (OSError, ValueError) as error:
+                status = f"error: {error}"
+        qc.append({ID_COL: scan.patient, "study": scan.study, "session": scan.session,
+                   "t1_source": "scanner_rms" if scan.combined else "five_echo_rms",
+                   "status": status or "not_run"})
+    write_csv(pd.DataFrame(qc), paths.qc)
+    if not rows:
+        print("No finished FastSurfer subjects; structure.csv not written", file=sys.stderr)
+        return
+    frame = pd.DataFrame(rows)
+    features = sorted(c for c in frame if c.startswith("mri_"))
+    incomplete = frame[features].isna().any(axis=1).sum()
+    if incomplete:
+        print(f"{incomplete} subjects lack some regions (left blank; imputed inside CV)",
+              file=sys.stderr)
+    write_csv(frame[[ID_COL, "study", *features]], paths.features)
+    counts = frame["study"].value_counts().to_dict()
+    print(f"Wrote {paths.features}: {len(frame)} people {counts}, {len(features)} features")
+
+
+# --------------------------------------------------------------------------
+# Orchestration
+# --------------------------------------------------------------------------
+def process_scans(scans: list[Scan], paths: Paths, args) -> dict[Path, str]:
+    """Convert (and run FastSurfer unless --stage convert); keep going past failures."""
+    dcm2niix = find_dcm2niix(args.dcm2niix)
+    statuses: dict[Path, str] = {}
+    for index, scan in enumerate(scans, start=1):
+        print(f"[{index}/{len(scans)}] {scan.location}", flush=True)
+        try:
+            t1 = convert_scan(scan, paths, dcm2niix)
+            statuses[scan.location] = "converted"
             if args.stage != "convert":
-                features = run_fastsurfer(t1, scan, fastsurfer_output, args)
-                rows.append({
-                    "study": args.study,
-                    "patient_id": scan.patient,
-                    "session": scan.session,
-                    "scan_archive": "|".join(sorted({
-                        path.relative_to(root).parts[0] for path in scan.sources
-                    })),
-                    "t1_source": "scanner_rms" if scan.combined else "five_echo_rms",
-                    **features,
-                })
+                run_fastsurfer(t1, scan, paths, args)
+                statuses[scan.location] = "ok"
         except (OSError, ValueError, IndexError, subprocess.CalledProcessError) as error:
             print(f"{scan.location} Error: {error}", file=sys.stderr)
-            failed += 1
-    if failed:
-        raise ValueError(f"{failed}/{len(scans)} scans failed. Completed scan folders can be reused.")
-    if rows:
-        import pandas as pd
-
-        frame = pd.DataFrame(rows)
-        filename = "raw_features_subset.csv" if args.subject else "raw_features.csv"
-        write_csv(frame.reindex(columns=[*ORIGIN, *sorted(set(frame) - set(ORIGIN))]),
-                  output / filename)
-
-        print("finished write out to write_csv\n\n")
+            statuses[scan.location] = f"error: {error}"
+    failed = sum(s.startswith("error") for s in statuses.values())
+    print(f"Finished: {len(scans) - failed} ok, {failed} failed (rerun to retry; finished "
+          "subjects are skipped)")
+    return statuses
 
 
-def load_cohort(feature_files: list[Path], metadata_path: Path):
-    import pandas as pd
-
-    frames = []
-    for path in feature_files:
-        frame = pd.read_csv(path, dtype=str, keep_default_na=False)
-        if not set(ORIGIN).issubset(frame) or not any(c.startswith("mri_") for c in frame):
-            raise ValueError(f"{path}: expected a raw_features.csv produced by this script")
-        if frame[["study", "patient_id", "session"]].eq("").any().any():
-            raise ValueError(f"{path}: missing study, patient ID, or session")
-        for key in KEY:
-            if not frame[key].map(lambda value: bool(SAFE_COMPONENT.fullmatch(value))).all():
-                raise ValueError(f"{path}: {key} must contain only letters, digits, _ or -")
-        frames.append(frame)
-    raw = pd.concat(frames, ignore_index=True)
-    session_number = raw.session.str.extract(r"^Session_([0-9]+)$", expand=False)
-    if session_number.isna().any():
-        raise ValueError("Expected session names of the form Session_<number>")
-    raw["_session_number"] = session_number.map(int)
-    if raw.duplicated([*KEY, "_session_number"]).any():
-        raise ValueError("Duplicate patient/session in the feature inputs")
-    # Ordinary ComBat assumes independent observations, so use one scan per patient/study.
-    raw = raw.sort_values("_session_number").drop_duplicates(KEY).drop(columns="_session_number")
-    metadata = pd.read_csv(metadata_path, dtype=str, keep_default_na=False)
-    required = {*KEY, "age", "sex", "diagnosis"}
-    if not required.issubset(metadata):
-        raise ValueError(f"Metadata is missing columns: {sorted(required - set(metadata))}")
-    for key in KEY:
-        metadata[key] = metadata[key].str.strip()
-    if metadata[KEY].eq("").any().any() or metadata.duplicated(KEY).any():
-        raise ValueError("Metadata requires a unique, nonempty study and patient_id per row")
-    overlap = (set(metadata) & set(raw)) - set(KEY)
-    if overlap or any(column.startswith("mri_") for column in metadata):
-        raise ValueError("Metadata columns must be distinct from scan and mri_ feature columns")
-    cohort = raw.merge(metadata, on=KEY, how="left", validate="one_to_one", indicator=True)
-    missing = cohort["_merge"].ne("both")
-    if missing.any():
-        raise ValueError(f"{missing.sum()} selected patients lack matching metadata rows")
-    return cohort.drop(columns="_merge")
-
-def harmonize_features(cohort):
-    import numpy as np
-    import pandas as pd
-    from neuroCombat import neuroCombat
-
-    covars = cohort[["study", "age", "sex", "diagnosis"]].copy()
-    counts = covars.study.value_counts()
-    if len(counts) < 2 or counts.min() < 2:
-        raise ValueError("ComBat requires at least two studies with at least two patients each")
-    covars["age"] = pd.to_numeric(covars.age, errors="raise")
-    for column in ("sex", "diagnosis"):
-        covars[column] = covars[column].str.strip()
-    if (not np.isfinite(covars.age).all()
-            or covars[["sex", "diagnosis"]].eq("").any().any()):
-        raise ValueError("Every selected patient needs a finite age, sex, and diagnosis")
-    categorical = [c for c in ("sex", "diagnosis") if covars[c].nunique() > 1]
-    continuous = ["age"] if covars.age.nunique() > 1 else []
-    design = pd.concat([
-        pd.get_dummies(covars.study, dtype=float),
-        *[pd.get_dummies(covars[c], drop_first=True, dtype=float) for c in categorical],
-        *[(covars[c] - covars[c].mean()) / covars[c].std() for c in continuous],
-    ], axis=1).to_numpy()
-    if design.shape[0] <= design.shape[1] or np.linalg.matrix_rank(design) < design.shape[1]:
-        raise ValueError("Study and covariates are confounded or there are too few patients")
-
-    columns = [c for c in cohort if c.startswith("mri_")]
-    numeric = cohort[columns].replace("", np.nan).apply(pd.to_numeric, errors="raise")
-    complete = np.isfinite(numeric).all(axis=0)
-    varies = numeric.groupby(covars.study).var().gt(0).all(axis=0)
-    retained = [c for c in columns if complete[c] and varies[c]]
-    dropped = [c for c in columns if c not in retained]
-    if len(retained) < 2:
-        raise ValueError("Fewer than two complete features vary within every study")
-    adjusted = neuroCombat(
-        dat=numeric[retained].to_numpy().T, covars=covars, batch_col="study",
-        categorical_cols=categorical, continuous_cols=continuous,
-    )["data"].T
-    if not np.isfinite(adjusted).all():
-        raise ValueError("ComBat returned nonfinite values; inspect batch and feature distributions")
-    values = pd.DataFrame(adjusted, columns=retained, index=cohort.index)
-    return pd.concat([cohort.drop(columns=columns), values], axis=1), dropped
-
-
-def save_harmonized(cohort, destination: Path) -> None:
-    if destination.exists():
-        raise ValueError(f"{destination} already exists; choose a new --combat-output")
-    frame, dropped = harmonize_features(cohort)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".combat-", dir=destination.parent) as tmp:
-        work = Path(tmp) / "combat"
-        write_csv(frame, work / "harmonized_features.csv")
-        for (study, patient), rows in frame.groupby(KEY, sort=False):
-            write_csv(rows, work / study / patient / "harmonized_features.csv")
-        (work / "excluded_features.txt").write_text("".join(f"{c}\n" for c in dropped))
-        work.rename(destination)
-
-
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--input", type=Path, default=Path("data/cobre_mri"))
-    parser.add_argument("--output", type=Path, default=Path("outputs/cobre_mri"))
-    parser.add_argument("--stage", choices=("discover", "convert", "extract", "harmonize", "all"),
-                        default="extract", help="extract includes NIfTI conversion (default)")
-    parser.add_argument("--subject", action="append", default=[], metavar="PATIENT_ID",
-                        help="limit processing to this patient; repeat for multiple patients")
-    parser.add_argument("--study", default="COBRE", help="label used in raw feature rows")
-    parser.add_argument("--metadata", type=Path, help="participant CSV for ComBat")
-    parser.add_argument("--combat-output", type=Path, help="override the ComBat output folder")
-    parser.add_argument("--additional-features", action="append", type=Path, default=[],
-                        metavar="RAW_FEATURES_CSV", help="repeat for additional studies")
-    parser.add_argument("--dcm2niix", default="dcm2niix")
-    parser.add_argument("--mri-concat", default="mri_concat")
+    parser.add_argument("--stage", choices=("discover", "convert", "extract", "export", "all"),
+                        default="all", help="extract = convert + FastSurfer; all = extract + export")
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--subject", action="append", default=[], metavar="ID",
+                        help="limit processing to this Anonymized ID; repeat for several")
+    parser.add_argument("--dcm2niix", help="path to dcm2niix (default: PATH or the venv's copy)")
     parser.add_argument("--fastsurfer", default="run_fastsurfer.sh",
                         help="executable or path to run_fastsurfer.sh")
-    parser.add_argument("--fastsurfer-output", type=Path, default=Path("$HOME/structural_fastsurfer"))
+    parser.add_argument("--fastsurfer-output", type=Path,
+                        help="FastSurfer subjects folder (default: data/structural/fastsurfer)")
     parser.add_argument("--fs-license", type=Path)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--threads", type=int, default=4)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.threads < 1:
-        parser.error("--threads must be great than 0")
-    if args.stage in {"harmonize", "all"} and not args.metadata:
-        parser.error("--metadata is required for harmonization")
-    if args.stage == "all" and (args.subject or not args.additional_features):
-        parser.error("--stage all requires --additional-features and a full cohort (omit --subject)")
-    if not SAFE_COMPONENT.fullmatch(args.study):
-        parser.error("--study must contain only letters, digits, _ or -")
+        parser.error("--threads must be greater than 0")
     return args
 
 
-def main() -> None:
-    args = parse_args()
-    output = args.output.resolve()
-    fastsurfer_output = args.fastsurfer_output.resolve()
-    if args.stage != "harmonize":
-        scans = discover_scans(args.input.resolve(), args.subject)
-        if args.stage == "discover":
-            for scan in scans:
-                print(f"{scan.location}: {'RMS' if scan.combined else 'raw echoes'}")
-            print(f"Found {len(scans)} patient sessions")
-            return
-        process_scans(args, scans, output, fastsurfer_output)
-    if args.stage in {"all", "harmonize"}:
-        cohort = load_cohort([output / "raw_features_subset.csv", *args.additional_features],
-                             args.metadata)
-        destination = args.combat_output or (output / "combat")
-        save_harmonized(cohort, destination.resolve())
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    fastsurfer_dir = args.fastsurfer_output.expanduser().resolve() if args.fastsurfer_output else None
+    paths = Paths(args.data_dir, fastsurfer_dir)
+
+    found = discover_scans(paths.data)
+    scans = select_scans(found, paths)
+    write_scan_list(scans, paths)
+    studies = {study: sum(s.study == study for s in scans) for study in STUDIES}
+    print(f"T1 sessions found: {len(found)}; one per labeled person: {len(scans)} {studies}")
+    if args.stage == "discover":
+        print(f"Scan list written to {paths.scan_list}")
+        return
+
+    if args.subject:
+        unknown = set(args.subject) - {s.patient for s in scans}
+        if unknown:
+            raise ValueError(f"Not in the scan list: {', '.join(sorted(unknown))}")
+        scans = [s for s in scans if s.patient in args.subject]
+
+    statuses = {}
+    if args.stage in ("convert", "extract", "all"):
+        statuses = process_scans(scans, paths, args)
+    if args.stage in ("export", "all") and not args.subject:
+        export_features(scans, paths, statuses)
 
 
 if __name__ == "__main__":

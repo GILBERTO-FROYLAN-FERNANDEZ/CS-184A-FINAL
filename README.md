@@ -46,6 +46,8 @@ CS-184A-FINAL/
 │   ├── fmri_edges.yaml           # resting-fMRI-only run (all 19,900 edges; slow, uses n_jobs)
 │   ├── cognition_fmri.yaml       # cognition vs cognition + fMRI (the fMRI project question)
 │   ├── cognition_ft.yaml         # FT-Transformer on cognition (CognitiveFTTransformer.py)
+│   ├── structure_baseline.yaml   # T1-only run (FastSurfer volumes + thickness), LR vs XGBoost
+│   ├── cognition_structure.yaml  # cognition vs cognition + T1 (the T1 project question)
 │   └── whitelisted-features.csv  # the 52 approved cognitive-test columns
 │
 ├── src/
@@ -53,7 +55,7 @@ CS-184A-FINAL/
 │   ├── preprocessing/
 │   │   ├── cognition.py          # cognitive tests -> data/features/cognition*.csv
 │   │   ├── people.py             # links the 108 people who have two IDs -> people.csv
-│   │   ├── structural_mri.py     # T1: dcm2niix -> FastSurfer -> regional features (untested)
+│   │   ├── structural_mri.py     # T1: dcm2niix -> FastSurfer -> data/features/structure.csv
 │   │   └── functional_mri.py     # resting fMRI -> Schaefer-200 connectivity + motion QC
 │   ├── evaluation/
 │   │   ├── evaluation.py         # nested CV, bootstrap, permutation tests, cross-study, confounds
@@ -104,7 +106,7 @@ python src/check_env.py             # should end with "All good."
 raw zips ──► extract (T1 + rest only) ──► preprocess ──► feature tables ──► models ──► evaluation
                                            T1: FastSurfer        cognition      Stage 1: one model per data type
                                            rest: nilearn         structure      Stage 2: late fusion (average)
-                                           ComBat harmonize      connectivity   Stage 3: multimodal Transformer
+                                                                 connectivity   Stage 3: multimodal Transformer
 ```
 
 Run from the repo root with `.venv` active:
@@ -119,7 +121,21 @@ python -m src.preprocessing.functional_mri --stage all --jobs 4   # -> data/feat
 python -m src.evaluation.evaluation --config configs/fmri_baseline.yaml        # -> results/fmri_baseline/
 python -m src.evaluation.evaluation --config configs/cognition_fmri.yaml       # -> results/cognition_fmri/
 python -m src.evaluation.evaluation --config configs/fmri_edges.yaml           # ~3 h -> results/fmri_edges/
+
+# Structural MRI (T1). FastSurfer needs macOS/Linux (or WSL/Docker) and a FreeSurfer license.
+python -m src.preprocessing.structural_mri --stage discover        # list the 253 scans (any OS)
+python -m src.preprocessing.structural_mri --stage all --fs-license license.txt \
+    --fastsurfer /path/to/run_fastsurfer.sh                         # -> data/features/structure.csv
+python -m src.evaluation.evaluation --config configs/structure_baseline.yaml   # -> results/structure_baseline/
+python -m src.evaluation.evaluation --config configs/cognition_structure.yaml  # -> results/cognition_structure/
 ```
+
+The T1 pipeline takes one scan per labeled person (earliest session, primary ID):
+COBRE's scanner-combined image, or BrainGluSchi's five echoes combined by root-mean-square.
+Header-only DICOM files are skipped, and series still missing slices are reported and
+left out. No ComBat harmonization: fitted on everyone at once it would use test-set
+people, and `evaluation.py` rejects harmonized inputs. FastSurfer output can be copied
+from another machine into `data/structural/fastsurfer/` and exported with `--stage export`.
 
 The fMRI pipeline runs natively on Windows (ANTsPy + nilearn, no FSL/Docker):
 1. It converts each resting scan from the zips and drops the first 5 volumes.
