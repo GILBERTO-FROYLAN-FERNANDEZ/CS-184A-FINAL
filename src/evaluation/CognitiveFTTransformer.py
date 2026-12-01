@@ -26,6 +26,11 @@ Data & Schema Alignment
   `youden_on_training_predictions` so standalone `.predict()` calls match
   `evaluation.py`.
 - Supports YAML experiment configurations through `evaluation.py`.
+- After evaluation, runs a separate ROC-AUC search/refit on the full configured
+  cohort and saves the reusable pipeline as
+  `results_dir/CognitiveFTTransformerModel.joblib`. Its neural network is
+  refit on all cohort rows with early stopping disabled; this does not change
+  the held-out evaluation metrics.
 
 Training & Stabilization Decisions
 ----------------------------------
@@ -67,6 +72,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
 import torch
@@ -162,7 +168,13 @@ def _estimate_total_ft_fits(config: dict[str, Any]) -> dict[str, int]:
     """Compute the exact number of FT-Transformer fits scheduled by config."""
     budget = config.get("models", {}).get(MODEL_NAME, {}).get("tuning_budget")
     if not budget:
-        return {"gate": 0, "cv": 0, "cross_study": 0, "total": 0}
+        return {
+            "gate": 0,
+            "cv": 0,
+            "cross_study": 0,
+            "final_model": 0,
+            "total": 0,
+        }
 
     inner_folds = int(budget["inner_folds"])
     n_trials = int(budget["n_trials"])
@@ -180,6 +192,7 @@ def _estimate_total_ft_fits(config: dict[str, Any]) -> dict[str, int]:
     gate_fits = 0
     cv_fits = 0
     cross_study_fits = 0
+    final_model_fits = 0
 
     for comparison in config.get("comparisons", []):
         specs = [comparison["baseline"], comparison["candidate"]]
@@ -194,12 +207,14 @@ def _estimate_total_ft_fits(config: dict[str, Any]) -> dict[str, int]:
         gate_fits += n_ft * gate_repeats * outer_folds * fits_per_outer
         cv_fits += n_ft * outer_folds * fits_per_outer
         cross_study_fits += n_ft * directions * fits_per_outer
+        final_model_fits = fits_per_outer + 1
 
     return {
         "gate": gate_fits,
         "cv": cv_fits,
         "cross_study": cross_study_fits,
-        "total": gate_fits + cv_fits + cross_study_fits,
+        "final_model": final_model_fits,
+        "total": gate_fits + cv_fits + cross_study_fits + final_model_fits,
     }
 
 
@@ -732,6 +747,10 @@ class CognitiveFTTransformer(ClassifierMixin, BaseEstimator):
             cal_bacc = self.train_metrics_.get("balanced_accuracy")
             cal_f1 = self.train_metrics_.get("f1")
 
+            if not logging.getLogger().handlers:
+                logging.basicConfig(
+                    level=logging.INFO, format="%(levelname)s: %(message)s"
+                )
             log.info(
                 "%s seed=%d blocks=%d d=%d lr=%.0e wd=%.0e | "
                 "rows=%d/%d | epoch=%d/%d (%.2fs) | "
@@ -780,6 +799,61 @@ def make_ft_transformer(seed: int = RANDOM_SEEDS[0]) -> CognitiveFTTransformer:
     return CognitiveFTTransformer(random_state=seed)
 
 
+def fit_final_ft_transformer(config: dict[str, Any]) -> Path:
+    """Tune on the full cognition cohort and save the fitted pipeline."""
+    ft_specs = [
+        spec
+        for comparison in eval_runner.define_comparisons(config)
+        for spec in (comparison["baseline"], comparison["candidate"])
+        if spec.get("model") == MODEL_NAME and "predictions" not in spec
+    ]
+    if not ft_specs:
+        raise ValueError("No trainable FT-Transformer specification found")
+
+    modalities = {tuple(spec["modalities"]) for spec in ft_specs}
+    if len(modalities) != 1:
+        raise ValueError(
+            "Cannot save one final FT-Transformer for different modality sets"
+        )
+    spec = ft_specs[0]
+
+    eval_runner._ACTIVE_CONFIG = config
+    tables = eval_runner.load_feature_tables(config)
+    subjects = eval_runner.build_subject_table(config, tables)
+    eval_runner.validate_subject_table(subjects)
+    eval_runner.validate_feature_joins(subjects, tables)
+    cohort = eval_runner.freeze_cohort(subjects, spec["modalities"])
+    people = pd.Index(cohort[eval_runner.ID])
+    matrix = eval_runner._feature_matrix(spec, people, tables)
+    labels = cohort.set_index(eval_runner.ID)["label"].astype(int)
+
+    fitted, threshold, tuning = eval_runner.fit_outer_fold(
+        spec,
+        people,
+        matrix,
+        labels,
+        config,
+        seed=int(config["seeds"][0]),
+    )
+    fitted.set_params(model__validation_fraction=None)
+    fitted.fit(matrix, labels)
+    fitted.named_steps["model"].threshold_ = threshold
+
+    model_path = (
+        Path(config["results_dir"]) / "CognitiveFTTransformerModel.joblib"
+    )
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(fitted, model_path)
+    log.info(
+        "Saved final full-cohort FT-Transformer to %s | "
+        "inner ROC-AUC=%.4f | params=%s",
+        model_path,
+        tuning["inner_best_auc"],
+        tuning["best_params"],
+    )
+    return model_path
+
+
 def register(name: str = MODEL_NAME) -> None:
     """Make `model: ft_transformer` available to evaluation.py (idempotent)."""
     if name in eval_runner.MODEL_FACTORIES:
@@ -821,11 +895,13 @@ def main(argv: list[str] | None = None) -> None:
     )
     log.info(
         "Scheduled FT-Transformer fits: %d total "
-        "(shuffled-label gate: %d, nested CV: %d, cross-study: %d)",
+        "(shuffled-label gate: %d, nested CV: %d, cross-study: %d, "
+        "final full-cohort model: %d)",
         fit_plan["total"],
         fit_plan["gate"],
         fit_plan["cv"],
         fit_plan["cross_study"],
+        fit_plan["final_model"],
     )
 
     if args.validate_only:
@@ -846,8 +922,10 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         aggregate = eval_runner.run_evaluation(args.config)
+        model_path = fit_final_ft_transformer(config)
         total_elapsed = time.time() - run_start
         log_evaluation_summary(aggregate, config, total_elapsed)
+        log.info("Reusable final model saved to: %s", model_path)
     finally:
         for key in (_ENV_PROGRESS_FILE, _ENV_TOTAL_FITS, _ENV_START_TIME):
             os.environ.pop(key, None)
