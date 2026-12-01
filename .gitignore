@@ -3,6 +3,9 @@
 data/
 www.nitrc.org/
 
+# Evaluation summaries are generated outputs.
+results/**/evaluation_summary.json
+
 # Medical imaging files anywhere else in the repo
 *.zip
 *.dcm
