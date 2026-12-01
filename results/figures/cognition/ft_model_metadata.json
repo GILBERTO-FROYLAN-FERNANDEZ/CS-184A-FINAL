@@ -1,0 +1,17 @@
+{
+  "pipeline": [
+    "impute",
+    "scale",
+    "model"
+  ],
+  "n_blocks": 2,
+  "d_block": 64,
+  "attention_heads": 4,
+  "attention_dropout": 0.3,
+  "ffn_dropout": 0.1,
+  "learning_rate": 0.0003,
+  "weight_decay": 1e-05,
+  "random_state": 0,
+  "threshold": 0.4427884519100189,
+  "best_epoch": 200
+}

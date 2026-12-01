@@ -1,0 +1,16 @@
+edge,net_a,net_b,coef,stability
+LH_SomMot_10 <-> RH_Limbic_OFC_1,SomMot,Limbic,0.02869278444731335,1.0
+LH_Vis_4 <-> RH_Cont_Par_1,Vis,Cont,-0.024745149317367078,1.0
+RH_Vis_4 <-> RH_Cont_Par_1,Vis,Cont,-0.024233409967913996,1.0
+LH_SomMot_9 <-> RH_SomMot_16,SomMot,SomMot,0.023820730348878476,1.0
+LH_DorsAttn_Post_7 <-> LH_Default_PFC_10,DorsAttn,Default,-0.023369854407303145,1.0
+LH_Vis_8 <-> RH_DorsAttn_Post_1,Vis,DorsAttn,-0.023098014574257662,1.0
+LH_Default_PFC_1 <-> RH_Cont_PFCl_3,Cont,Default,-0.02309283867701188,1.0
+LH_SalVentAttn_ParOper_1 <-> RH_Cont_Par_2,SalVentAttn,Cont,-0.02303513127536738,1.0
+RH_DorsAttn_Post_3 <-> RH_Cont_PFCmp_1,DorsAttn,Cont,0.022551139847174217,1.0
+RH_Limbic_TempPole_1 <-> RH_Cont_Cing_1,Limbic,Cont,-0.02249860609239518,1.0
+LH_Limbic_OFC_2 <-> LH_Limbic_TempPole_4,Limbic,Limbic,0.02248453911510473,1.0
+LH_SalVentAttn_FrOperIns_1 <-> LH_Cont_Par_2,SalVentAttn,Cont,0.022340709604738565,1.0
+RH_SomMot_11 <-> RH_SalVentAttn_Med_2,SomMot,SalVentAttn,0.02233946324339429,1.0
+RH_Cont_PFCl_4 <-> RH_Cont_Cing_2,Cont,Cont,0.022122619856006095,1.0
+LH_SalVentAttn_FrOperIns_2 <-> RH_Vis_3,Vis,SalVentAttn,-0.02168025492221515,1.0
