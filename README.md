@@ -45,6 +45,7 @@ CS-184A-FINAL/
 │   ├── fmri_baseline.yaml        # resting-fMRI-only run (28 network-connectivity features)
 │   ├── fmri_edges.yaml           # resting-fMRI-only run (all 19,900 edges; slow, uses n_jobs)
 │   ├── cognition_fmri.yaml       # cognition vs cognition + fMRI (the fMRI project question)
+│   ├── cognition_ft.yaml         # FT-Transformer on cognition (CognitiveFTTransformer.py)
 │   └── whitelisted-features.csv  # the 52 approved cognitive-test columns
 │
 ├── src/
@@ -54,11 +55,21 @@ CS-184A-FINAL/
 │   │   ├── people.py             # links the 108 people who have two IDs -> people.csv
 │   │   ├── structural_mri.py     # T1: dcm2niix -> FastSurfer -> regional features (untested)
 │   │   └── functional_mri.py     # resting fMRI -> Schaefer-200 connectivity + motion QC
-│   └── evaluation/
-│       └── evaluation.py         # nested CV, bootstrap, permutation tests, cross-study, confounds
+│   ├── evaluation/
+│   │   ├── evaluation.py         # nested CV, bootstrap, permutation tests, cross-study, confounds
+│   │   └── CognitiveFTTransformer.py  # FT-Transformer evaluation on cognition (cognition_ft.yaml)
+│   └── models/
+│       └── model.py              # per-type model initializers and late fusion
 │
 └── results/                  # aggregate results only (no subject IDs)
 ```
+
+`src/models/model.py` contains model initializers only. Logistic regression and
+XGBoost can be configured independently for cognition, structure, and
+connectivity; FT-Transformers handle cognition and structure; the Brain
+Network Transformer handles connectivity. `LateFusion` averages positive-class
+probabilities supplied by the per-type models. Network training is not
+implemented in this module yet.
 
 ## Data
 

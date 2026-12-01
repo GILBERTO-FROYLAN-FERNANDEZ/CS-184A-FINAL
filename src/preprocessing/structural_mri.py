@@ -63,11 +63,9 @@ def discover_scans(root: Path, only: list[str]) -> list[Scan]:
     """Get a dict of (patientID, SessionNumber) -> sessionPath"""
     sessions = defaultdict(list)
     missing = []
-    for number in range(1, 23):
-        archive = root / f"scan_data{number:03}"
-        base = archive / "human/dicom/triotim/vcalhoun/cobre_07325"
+    for scan_data_folder in root.iterdir():
+        base = scan_data_folder / "human/dicom/triotim/vcalhoun/cobre_07325"
         if not base.is_dir():
-            missing.append(archive.name)
             continue
         for patient in base.iterdir():
             if only and patient.name not in only:
@@ -75,8 +73,8 @@ def discover_scans(root: Path, only: list[str]) -> list[Scan]:
             for session in sorted(patient.iterdir()):
                 if session.is_dir() and SESSION.fullmatch(session.name):
                     sessions[patient.name, session.name].append(session)
-    if missing:
-        print("Archive paths missing: " + ", ".join(missing), file=sys.stderr)
+    # if missing:
+    #     print("Archive paths missing: " + ", ".join(missing), file=sys.stderr)
     
     # Create list of file paths to mprage folders with note if it's a rms or not
     scans = []
@@ -256,6 +254,8 @@ def process_scans(args, scans: list[Scan], output: Path) -> None:
         print(f"Processing {scan.location}", flush=True)
         try:
             t1 = convert_scan(scan, root, output / "nifti", args)
+
+            print(f"Successfully processed  {scan.location}\n", flush=True)
             if args.stage != "convert":
                 features = run_fastsurfer(t1, scan, output / "fastsurfer", args)
                 rows.append({
@@ -280,6 +280,8 @@ def process_scans(args, scans: list[Scan], output: Path) -> None:
         filename = "raw_features_subset.csv" if args.subject else "raw_features.csv"
         write_csv(frame.reindex(columns=[*ORIGIN, *sorted(set(frame) - set(ORIGIN))]),
                   output / filename)
+
+        print("finished write out to write_csv\n\n")
 
 
 def load_cohort(feature_files: list[Path], metadata_path: Path):
