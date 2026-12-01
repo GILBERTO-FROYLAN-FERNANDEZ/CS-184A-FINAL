@@ -122,10 +122,12 @@ python -m src.evaluation.evaluation --config configs/fmri_baseline.yaml        #
 python -m src.evaluation.evaluation --config configs/cognition_fmri.yaml       # -> results/cognition_fmri/
 python -m src.evaluation.evaluation --config configs/fmri_edges.yaml           # ~3 h -> results/fmri_edges/
 
-# Structural MRI (T1). FastSurfer needs macOS/Linux (or WSL/Docker) and a FreeSurfer license.
-python -m src.preprocessing.structural_mri --stage discover        # list the 253 scans (any OS)
-python -m src.preprocessing.structural_mri --stage all --fs-license license.txt \
-    --fastsurfer /path/to/run_fastsurfer.sh                         # -> data/features/structure.csv
+# Structural MRI (T1). FastSurfer needs Linux/macOS: on Windows it runs inside WSL (Ubuntu).
+python -m src.preprocessing.structural_mri --stage convert       # Windows: 253 scans -> NIfTI (~30 min)
+#   in Ubuntu, from the repo folder (/mnt/c/...), ~1 min per scan on the GPU (~4 h):
+#   source ~/fs-env/bin/activate && python -m src.preprocessing.structural_mri --stage extract \
+#       --seg-only --device cuda --threads 8 --fastsurfer ~/FastSurfer/run_fastsurfer.sh
+python -m src.preprocessing.structural_mri --stage export        # -> data/features/structure.csv
 python -m src.evaluation.evaluation --config configs/structure_baseline.yaml   # -> results/structure_baseline/
 python -m src.evaluation.evaluation --config configs/cognition_structure.yaml  # -> results/cognition_structure/
 ```
@@ -136,6 +138,8 @@ Header-only DICOM files are skipped, and series still missing slices are reporte
 left out. No ComBat harmonization: fitted on everyone at once it would use test-set
 people, and `evaluation.py` rejects harmonized inputs. FastSurfer output can be copied
 from another machine into `data/structural/fastsurfer/` and exported with `--stage export`.
+`--seg-only` (used here) gives volumes of 99 regions (subcortical + DKT cortical) and brain
+volume, without cortical thickness; FastSurfer setup in WSL is in the script's docstring.
 
 The fMRI pipeline runs natively on Windows (ANTsPy + nilearn, no FSL/Docker):
 1. It converts each resting scan from the zips and drops the first 5 volumes.

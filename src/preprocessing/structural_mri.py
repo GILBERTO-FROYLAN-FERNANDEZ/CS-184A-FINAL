@@ -11,8 +11,11 @@ Pipeline (one T1 per labeled person):
 2. convert   DICOM -> NIfTI with dcm2niix. Use the scanner's RMS image when there is
              one (COBRE mprage_5e_RMS); otherwise combine the five echoes by
              voxelwise root-mean-square (numpy, so FreeSurfer is not needed).
-3. extract   Run FastSurfer (segmentation + surfaces) and read regional volumes
-             (aseg), DKT cortical volume and thickness per hemisphere, and eTIV.
+3. extract   Run FastSurfer and read its regional statistics. Full mode (segmentation
+             + surfaces, ~1 h/scan): aseg volumes, DKT cortical volume and thickness
+             per hemisphere, and eTIV. --seg-only (~1 min/scan on a GPU, no
+             FreeSurfer license): volumes of all 99 aseg+DKT regions + brain-mask volume.
+             extract/export reuse data/structural/scan_list.csv from step 1.
 4. export    Write data/features/structure.csv (Anonymized ID, study, mri_* features)
              for src/evaluation/evaluation.py, plus a QC table under data/structural/.
 
@@ -28,7 +31,20 @@ Examples:
     # DICOM -> NIfTI only (works on Windows; dcm2niix ships with the pip package)
     python -m src.preprocessing.structural_mri --stage convert
 
-    # FastSurfer (macOS/Linux, or Linux inside WSL / Docker), then export
+    # Windows: run FastSurfer inside WSL (Ubuntu), GPU segmentation only. One-time setup
+    # in Ubuntu: sudo apt install -y python3.12-venv python3-pip
+    #   git clone --branch stable --depth 1 https://github.com/Deep-MI/FastSurfer.git ~/FastSurfer
+    #   python3 -m venv ~/fs-env && ~/fs-env/bin/pip install uv && cd ~/FastSurfer &&
+    #   ~/fs-env/bin/uv pip compile --python ~/fs-env/bin/python --torch-backend=cu132 \\
+    #     requirements.txt | ~/fs-env/bin/uv pip sync --python ~/fs-env/bin/python \\
+    #     --torch-backend=cu132 -
+    # Then convert on Windows (above), and from the repo folder in Ubuntu (/mnt/c/...):
+    source ~/fs-env/bin/activate && python -m src.preprocessing.structural_mri \\
+        --stage extract --seg-only --device cuda --threads 8 \\
+        --fastsurfer ~/FastSurfer/run_fastsurfer.sh
+    # and export on Windows: python -m src.preprocessing.structural_mri --stage export
+
+    # macOS/Linux, full mode (surfaces + thickness), then export
     source /Applications/FastSurfer2.7.0.dev0/macos_setup_fastsurfer.sh &&
     ./.venv/bin/python -m src.preprocessing.structural_mri \\
         --stage all \\
@@ -68,6 +84,9 @@ N_ECHOES = 5
 # Some downloaded DICOMs are header-only (no pixel data); dcm2niix fails on a series
 # that contains them. Files smaller than this fraction of the median are skipped.
 FULL_FILE_FRACTION = 0.5
+# Segmentation only, without the corpus callosum, hypothalamus and cerebellum
+# sub-modules (their outputs aren't used; skipping them saves ~1 min per scan).
+SEG_ONLY_ARGS = ["--seg_only", "--no_cc", "--no_hypothal", "--no_cereb"]
 
 
 @dataclass(frozen=True)
@@ -168,6 +187,19 @@ def select_scans(scans: list[Scan], paths: Paths) -> list[Scan]:
     for scan in sorted(first.values(), key=lambda s: primary.get(s.patient, s.patient) != s.patient):
         by_person.setdefault(primary.get(scan.patient, scan.patient), scan)
     return sorted(by_person.values(), key=lambda s: (s.study, s.patient))
+
+
+def read_scan_list(paths: Paths) -> list[Scan]:
+    """The scans chosen by an earlier discover/convert run (data/structural/scan_list.csv).
+
+    extract/export reuse it instead of searching the DICOM folders again: that search
+    checks every DICOM file and is very slow from WSL, where Windows drives are remote.
+    """
+    import pandas as pd
+
+    frame = pd.read_csv(paths.scan_list, dtype=str)
+    return [Scan(row["study"], row[ID_COL], row["session"], paths.data / row["series"],
+                 row["t1_source"] == "scanner_rms") for _, row in frame.iterrows()]
 
 
 def write_scan_list(scans: list[Scan], paths: Paths) -> None:
@@ -312,6 +344,14 @@ def read_stats(path: Path, name: str, measures: dict[str, str], prefix: str) -> 
     return values
 
 
+def read_measure(path: Path, name: str) -> float | None:
+    """A '# Measure <name>, ..., <value>, <units>' header value, or None if absent."""
+    for line in path.read_text().splitlines():
+        if line.startswith(f"# Measure {name},"):
+            return float(line.split(",")[3])
+    return None
+
+
 def read_etiv(path: Path) -> float:
     """Estimated total intracranial volume from the aseg.stats header."""
     for line in path.read_text().splitlines():
@@ -320,7 +360,31 @@ def read_etiv(path: Path) -> float:
     raise ValueError(f"{path}: no EstimatedTotalIntraCranialVol measure")
 
 
+def brain_mask_volume(subject: Path) -> float:
+    """Volume of FastSurfer's brain mask (mm^3), a head-size measure for seg-only runs."""
+    import nibabel as nib
+    import numpy as np
+
+    mask = nib.load(subject / "mri" / "mask.mgz")
+    voxel = float(np.prod(mask.header.get_zooms()[:3]))
+    return float(np.count_nonzero(np.asarray(mask.dataobj))) * voxel
+
+
 def extract_features(stats: Path) -> dict:
+    """Regional features from a FastSurfer subject's stats folder.
+
+    Full runs (segmentation + surfaces): aseg volumes, eTIV, and per-hemisphere DKT
+    cortical volume and thickness. Segmentation-only runs (--seg-only): volumes of
+    every aseg+DKT label (subcortical and cortical regions) and brain-mask volume.
+    """
+    # FastSurfer's aseg+DKT.stats is a Linux symlink to aseg+DKT.VINN.stats, which
+    # Windows can't open, so read the real file when it exists.
+    seg_stats = next((stats / name for name in ("aseg+DKT.VINN.stats", "aseg+DKT.stats")
+                      if os.path.isfile(stats / name)), None)
+    if not os.path.isfile(stats / "aseg.stats") and seg_stats is not None:
+        values = read_stats(seg_stats, "StructName", {"Volume_mm3": "volume_mm3"}, "asegdkt")
+        values["mri_brainmask_mm3"] = read_measure(seg_stats, "Mask") or brain_mask_volume(stats.parent)
+        return values
     values = read_stats(stats / "aseg.stats", "StructName",
                         {"Volume_mm3": "volume_mm3"}, "aseg")
     values["mri_eTIV_mm3"] = read_etiv(stats / "aseg.stats")
@@ -333,19 +397,22 @@ def extract_features(stats: Path) -> dict:
 
 
 def run_fastsurfer(t1: Path, scan: Scan, paths: Paths, args) -> dict:
-    """Run segmentation and surfaces, then return a flat regional feature row."""
+    """Run FastSurfer (segmentation, plus surfaces unless --seg-only); return features."""
     destination = paths.fastsurfer / scan.location
     if destination.exists():
         return extract_features(destination / "stats")
-    if not args.fs_license or not args.fs_license.is_file():
-        raise ValueError("Supply an existing FreeSurfer license path with --fs-license")
+    license_args = []
+    if not args.seg_only:
+        if not args.fs_license or not args.fs_license.is_file():
+            raise ValueError("Supply an existing FreeSurfer license path with --fs-license")
+        license_args = ["--fs_license", args.fs_license.resolve()]
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{scan.session}-", dir=destination.parent) as tmp:
         subject = Path(tmp) / scan.session
         run_command([args.fastsurfer, "--t1", t1.resolve(), "--sid", scan.session, "--sd", tmp,
-                     "--fs_license", args.fs_license.resolve(), "--device", args.device,
-                     "--threads", str(args.threads)])
+                     *license_args, *(SEG_ONLY_ARGS if args.seg_only else []),
+                     "--device", args.device, "--threads", str(args.threads)])
         features = extract_features(subject / "stats")
         subject.rename(destination)
     return features
@@ -385,6 +452,9 @@ def export_features(scans: list[Scan], paths: Paths, statuses: dict[Path, str]) 
         return
     frame = pd.DataFrame(rows)
     features = sorted(c for c in frame if c.startswith("mri_"))
+    if any(c.startswith("mri_asegdkt_") for c in features) and any(
+            c.startswith("mri_aseg_") for c in features):
+        raise ValueError("Mix of --seg-only and full FastSurfer outputs; use one mode for everyone")
     incomplete = frame[features].isna().any(axis=1).sum()
     if incomplete:
         print(f"{incomplete} subjects lack some regions (left blank; imputed inside CV)",
@@ -399,12 +469,15 @@ def export_features(scans: list[Scan], paths: Paths, statuses: dict[Path, str]) 
 # --------------------------------------------------------------------------
 def process_scans(scans: list[Scan], paths: Paths, args) -> dict[Path, str]:
     """Convert (and run FastSurfer unless --stage convert); keep going past failures."""
-    dcm2niix = find_dcm2niix(args.dcm2niix)
+    dcm2niix = None  # looked up only if a scan still needs converting
     statuses: dict[Path, str] = {}
     for index, scan in enumerate(scans, start=1):
         print(f"[{index}/{len(scans)}] {scan.location}", flush=True)
         try:
-            t1 = convert_scan(scan, paths, dcm2niix)
+            t1 = paths.nifti / scan.location / "T1w.nii.gz"
+            if not t1.is_file():
+                dcm2niix = dcm2niix or find_dcm2niix(args.dcm2niix)
+            t1 = convert_scan(scan, paths, dcm2niix or "")
             statuses[scan.location] = "converted"
             if args.stage != "convert":
                 run_fastsurfer(t1, scan, paths, args)
@@ -431,7 +504,10 @@ def parse_args(argv=None):
                         help="executable or path to run_fastsurfer.sh")
     parser.add_argument("--fastsurfer-output", type=Path,
                         help="FastSurfer subjects folder (default: data/structural/fastsurfer)")
-    parser.add_argument("--fs-license", type=Path)
+    parser.add_argument("--fs-license", type=Path, help="FreeSurfer license (not needed with --seg-only)")
+    parser.add_argument("--seg-only", action="store_true",
+                        help="FastSurfer segmentation only: regional volumes, no surfaces or "
+                             "thickness; ~1-2 min per scan on a GPU instead of ~1 h")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args(argv)
@@ -445,11 +521,15 @@ def main(argv=None) -> None:
     fastsurfer_dir = args.fastsurfer_output.expanduser().resolve() if args.fastsurfer_output else None
     paths = Paths(args.data_dir, fastsurfer_dir)
 
-    found = discover_scans(paths.data)
-    scans = select_scans(found, paths)
-    write_scan_list(scans, paths)
-    studies = {study: sum(s.study == study for s in scans) for study in STUDIES}
-    print(f"T1 sessions found: {len(found)}; one per labeled person: {len(scans)} {studies}")
+    if args.stage in ("extract", "export") and paths.scan_list.is_file():
+        scans = read_scan_list(paths)
+        print(f"Using {paths.scan_list}: {len(scans)} scans (run --stage discover to rebuild)")
+    else:
+        found = discover_scans(paths.data)
+        scans = select_scans(found, paths)
+        write_scan_list(scans, paths)
+        studies = {study: sum(s.study == study for s in scans) for study in STUDIES}
+        print(f"T1 sessions found: {len(found)}; one per labeled person: {len(scans)} {studies}")
     if args.stage == "discover":
         print(f"Scan list written to {paths.scan_list}")
         return
