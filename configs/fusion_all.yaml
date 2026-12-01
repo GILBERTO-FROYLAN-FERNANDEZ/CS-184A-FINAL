@@ -1,0 +1,129 @@
+# Cognition vs late fusion of all three data types: cognition + T1 + resting fMRI.
+# Same late-fusion model as configs/fusion_cognition_fmri.yaml, with a third logistic
+# regression on the FastSurfer T1 volumes (data/features/structure.csv). Cohort: people
+# with all three (fMRI passing motion QC). Non-confirmatory (unadjusted p).
+# Run:  python -m src.evaluation.evaluation --config configs/fusion_all.yaml
+n_jobs: 8
+
+subjects:
+  demographics:
+    COBRE: data/cobre_clinical/1139_Demographics_20261123.csv
+    BrainGluSchi: data/braingluschi_clinical/2079_Demographics_20261123.csv
+  enrollment_summary: data/cobre_clinical/enrollment_summary.csv
+  canonical_study: enrollment_summary
+  missing_enrollment: demographics_source
+  people: data/features/people.csv
+  label_map:
+    control:
+    - Control
+    - Old Control
+    - Young Control
+    schizophrenia:
+    - Schizophrenia
+    - Chronic Sz
+    - Early Sz
+  exclude_subject_types:
+  - Bipolar
+  - Schizoaffective
+  early_subject_type: Early Sz
+  availability: from_feature_tables
+  qc:
+    fmri_max_mean_fd_mm: 0.5
+features:
+  cognition: data/features/cognition.csv
+  structure: data/features/structure.csv
+  connectivity: data/features/connectivity
+cognition_study: data/features/cognition_study.csv
+cognition_features: data/features/cognition_features.csv
+cognition_missingness: data/features/cognition_missingness.csv
+cognition_whitelist: configs/whitelisted-features.csv
+cognition_indicators: data/features/cognition_indicators.csv
+confounds:
+  motion: data/features/motion.csv
+  medication: data/features/medication.csv
+  illness_duration: data/features/illness_duration.csv
+results_dir: results/fusion_all
+private_dir: data/private/fusion_all
+seeds:
+- 0
+- 1
+- 2
+n_folds: 5
+stratify_by:
+- label
+- study
+metrics:
+  primary: roc_auc
+  secondary:
+  - balanced_accuracy
+  - f1
+threshold:
+  rule: youden_on_training_predictions
+bootstrap:
+  n_resamples: 1000
+  ci_level: 0.95
+  resample_unit: person
+permutation:
+  n_permutations: 10000
+  paired: true
+multiple_comparisons:
+  method: holm
+  family: confirmatory
+shuffled_label_gate:
+  enabled: true
+  n_repeats: 3
+  max_mean_auc: 0.55
+cross_study:
+  directions:
+  - train: COBRE
+    test: BrainGluSchi
+  - train: BrainGluSchi
+    test: COBRE
+early_illness:
+  subject_type: Early Sz
+  early_control_group: BrainGluSchi
+early_control_group: BrainGluSchi
+interpretation:
+  methods:
+  - permutation_importance
+  - shap
+models:
+  logistic_regression:
+    tuning_budget:
+      inner_folds: 5
+      n_trials: 30
+  xgboost:
+    tuning_budget:
+      inner_folds: 5
+      n_trials: 30
+  ft_transformer:
+    tuning_budget:
+      inner_folds: 3
+      n_trials: 15
+  late_fusion:
+    tuning_budget:
+      inner_folds: 3
+      n_trials: 2      # the two combine settings: mean, stack
+  brain_network_transformer:
+    tuning_budget:
+      inner_folds: 3
+      n_trials: 15
+comparisons:
+- name: cognition_vs_late_fusion_all
+  confirmatory: false
+  modalities:
+  - cognition
+  - structure
+  - connectivity
+  baseline:
+    name: lr_cognition
+    model: logistic_regression
+    modalities:
+    - cognition
+  candidate:
+    name: late_fusion_all
+    model: late_fusion
+    modalities:
+    - cognition
+    - structure
+    - connectivity

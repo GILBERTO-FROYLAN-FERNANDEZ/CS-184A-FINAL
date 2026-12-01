@@ -48,6 +48,8 @@ CS-184A-FINAL/
 │   ├── cognition_ft.yaml         # FT-Transformer on cognition (CognitiveFTTransformer.py)
 │   ├── structure_baseline.yaml   # T1-only run (FastSurfer volumes + thickness), LR vs XGBoost
 │   ├── cognition_structure.yaml  # cognition vs cognition + T1 (the T1 project question)
+│   ├── fusion_cognition_fmri.yaml # cognition vs late fusion of cognition + fMRI edges
+│   ├── fusion_all.yaml           # cognition vs late fusion of cognition + T1 + fMRI
 │   └── whitelisted-features.csv  # the 52 approved cognitive-test columns
 │
 ├── src/
@@ -61,7 +63,10 @@ CS-184A-FINAL/
 │   │   ├── evaluation.py         # nested CV, bootstrap, permutation tests, cross-study, confounds
 │   │   └── CognitiveFTTransformer.py  # FT-Transformer evaluation on cognition (cognition_ft.yaml)
 │   └── models/
-│       └── model.py              # per-type model initializers and late fusion
+│       ├── model.py              # per-type model initializers
+│       ├── brain_network_transformer.py  # BNT for connectivity (registered in evaluation.py)
+│       ├── late_fusion.py        # one LR per data type, averaged or stacked (late_fusion)
+│       └── save_final_models.py  # full-cohort models -> data/private/models/ for the notebook
 │
 └── results/                  # aggregate results only (no subject IDs)
 ```
@@ -105,7 +110,7 @@ python src/check_env.py             # should end with "All good."
 ```
 raw zips ──► extract (T1 + rest only) ──► preprocess ──► feature tables ──► models ──► evaluation
                                            T1: FastSurfer        cognition      Stage 1: one model per data type
-                                           rest: nilearn         structure      Stage 2: late fusion (average)
+                                           rest: nilearn         structure      Stage 2: late fusion (mean/stack)
                                                                  connectivity   Stage 3: multimodal Transformer
 ```
 
@@ -130,6 +135,11 @@ python -m src.preprocessing.structural_mri --stage convert       # Windows: 253 
 python -m src.preprocessing.structural_mri --stage export        # -> data/features/structure.csv
 python -m src.evaluation.evaluation --config configs/structure_baseline.yaml   # -> results/structure_baseline/
 python -m src.evaluation.evaluation --config configs/cognition_structure.yaml  # -> results/cognition_structure/
+
+# Late fusion: one logistic regression per data type inside each training fold, combined
+# by averaging or stacking (chosen by inner CV). ~30 min each with n_jobs: 8.
+python -m src.evaluation.evaluation --config configs/fusion_cognition_fmri.yaml # -> results/fusion_cognition_fmri/
+python -m src.evaluation.evaluation --config configs/fusion_all.yaml            # -> results/fusion_all/ (needs T1)
 ```
 
 The T1 pipeline takes one scan per labeled person (earliest session, primary ID):

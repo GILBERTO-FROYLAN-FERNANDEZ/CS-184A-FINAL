@@ -171,6 +171,15 @@ def _ensure_brain_network_transformer() -> None:
     )
 
 
+def _ensure_late_fusion() -> None:
+    """Register late fusion (src/models/late_fusion.py): one LR per modality, combined."""
+    if "late_fusion" in MODEL_FACTORIES:
+        return
+    from src.models.late_fusion import SEARCH_SPACE, LateFusion
+
+    MODEL_FACTORIES["late_fusion"] = (lambda: LateFusion(random_state=0), dict(SEARCH_SPACE))
+
+
 def _ids(frame: pd.DataFrame, source: str) -> pd.DataFrame:
     """Normalize and validate IDs without logging or exporting their values."""
     if ID not in frame.columns:
@@ -907,6 +916,7 @@ def validate_model_interface(spec: ModelSpec) -> None:
     if "predictions" not in spec:
         _ensure_xgboost()
         _ensure_brain_network_transformer()
+        _ensure_late_fusion()
         if spec["model"] not in MODEL_FACTORIES:
             raise NotImplementedError(
                 f"{spec['model']} has no registered estimator factory. "
@@ -1015,6 +1025,9 @@ def fit_outer_fold(
             ("model", factory()),
         ]
     )
+    if getattr(pipeline.named_steps["model"], "requires_feature_names", False):
+        # e.g. late fusion splits columns by their "<modality>::" prefix
+        pipeline.set_output(transform="pandas")
     inner = StratifiedKFold(
         n_splits=folds, shuffle=True, random_state=seed
     )
