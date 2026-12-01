@@ -36,7 +36,7 @@ private_dir: data/private/cognition_ft
 
 # Parallelize inner CV trials safely (TORCH_NUM_THREADS=1 in CognitiveFTTransformer.py
 # prevents CPU thread oversubscription across workers).
-n_jobs: 4
+n_jobs: 12   # same results as 4; ~3x faster on 16 threads
 
 seeds: [0, 1, 2]
 n_folds: 5
@@ -60,7 +60,7 @@ multiple_comparisons:
 
 shuffled_label_gate:
   enabled: true
-  n_repeats: 3
+  n_repeats: 10   # 3 was too noisy for cognition: leak-free LR averages 0.501 but single repeats span 0.39-0.61, so a 3-repeat mean fails 0.55 ~4% of the time
   max_mean_auc: 0.55
 
 cross_study:
