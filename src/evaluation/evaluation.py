@@ -154,6 +154,23 @@ def _ensure_xgboost() -> None:
     )
 
 
+def _ensure_brain_network_transformer() -> None:
+    """Register the BNT (src/models/brain_network_transformer.py) if PyTorch is available."""
+    if "brain_network_transformer" in MODEL_FACTORIES:
+        return
+    try:
+        from src.models.brain_network_transformer import (
+            SEARCH_SPACE,
+            BrainNetworkTransformer,
+        )
+    except ImportError:
+        return
+    MODEL_FACTORIES["brain_network_transformer"] = (
+        lambda: BrainNetworkTransformer(random_state=0),
+        dict(SEARCH_SPACE),
+    )
+
+
 def _ids(frame: pd.DataFrame, source: str) -> pd.DataFrame:
     """Normalize and validate IDs without logging or exporting their values."""
     if ID not in frame.columns:
@@ -626,7 +643,9 @@ def build_subject_table(
 
     motion_path = Path(config.get("confounds", {}).get("motion", ""))
     if motion_path.is_file():
-        motion = _unique(_read_csv(motion_path), "motion")
+        motion = rekey_to_primary(
+            _unique(_read_csv(motion_path), "motion"), primary, "motion"
+        )
         if "mean_fd_mm" not in motion:
             raise ValueError("motion.csv must contain mean_fd_mm")
         motion["mean_fd_mm"] = pd.to_numeric(
@@ -887,6 +906,7 @@ def validate_model_interface(spec: ModelSpec) -> None:
         raise ValueError("Model spec needs name and modalities")
     if "predictions" not in spec:
         _ensure_xgboost()
+        _ensure_brain_network_transformer()
         if spec["model"] not in MODEL_FACTORIES:
             raise NotImplementedError(
                 f"{spec['model']} has no registered estimator factory. "
@@ -1006,7 +1026,9 @@ def fit_outer_fold(
         scoring="roc_auc",
         refit=True,
         random_state=seed,
-        n_jobs=1,
+        # Parallel search scores the same candidates on the same folds, so results
+        # don't depend on n_jobs; it only changes speed (config key, default 1).
+        n_jobs=int(config.get("n_jobs", 1)),
         error_score="raise",
     )
     search.fit(features.loc[train_people], labels.loc[train_people])
@@ -1020,7 +1042,7 @@ def fit_outer_fold(
         labels.loc[train_people],
         cv=inner,
         method="predict_proba",
-        n_jobs=1,
+        n_jobs=int(config.get("n_jobs", 1)),
     )[:, 1]
     threshold = select_threshold(
         pd.Series(inner_oof, index=train_people),
