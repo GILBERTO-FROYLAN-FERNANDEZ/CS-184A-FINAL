@@ -527,6 +527,7 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
         figsize=(11.5, 5.0),
         gridspec_kw={"width_ratios": [1.0, 1.2], "wspace": 0.42},
     )
+    fig.subplots_adjust(left=0.2)
     if c1 in piv.columns and c2 in piv.columns:
         cognition = piv.loc[
             piv.index.to_series().astype(str).str.contains("cognition", case=False)
@@ -534,12 +535,27 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
         other_models = piv.drop(index=cognition.index)
         x = np.array([0, 1])
 
+        other_end_labels = []
         for model, row in other_models.iterrows():
             overview_ax.plot(
                 x, [row[c1], row[c2]], marker="o", color=ORANGE, alpha=0.8, lw=1.8,
                 label=model,
             )
-            overview_ax.text(1.04, row[c2], model, ha="left", va="center", fontsize=7.5)
+            other_end_labels.append((float(row[c2]), model))
+
+        other_end_labels.sort()
+        min_label_gap = 0.018
+        placed_labels = []
+        for value, model in other_end_labels:
+            label_y = value
+            if placed_labels and label_y - placed_labels[-1][2] < min_label_gap:
+                label_y = placed_labels[-1][2] + min_label_gap
+            placed_labels.append((value, model, label_y))
+
+        for _, model, label_y in placed_labels:
+            overview_ax.text(
+                1.04, label_y, model, ha="left", va="center", fontsize=7.5
+            )
 
         if not cognition.empty:
             mean_auc = cognition[[c1, c2]].mean()
@@ -547,31 +563,40 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
             max_auc = cognition[[c1, c2]].max()
             overview_ax.fill_between(
                 x, [min_auc[c1], min_auc[c2]], [max_auc[c1], max_auc[c2]],
-                color=BLUE, alpha=0.16, label="Cognition-including model range",
+                color=BLUE, alpha=0.16, label="Cognition-including\nmodel range",
             )
             overview_ax.plot(
                 x, [mean_auc[c1], mean_auc[c2]], marker="o", color=BLUE, lw=2.8,
-                label="Cognition-including models (mean)",
+                label="Cognition-including\nmodels (mean)",
             )
 
-            cognition_colors = plt.get_cmap("Blues")(
-                np.linspace(0.5, 0.9, len(cognition))
-            )
-            markers = ["o", "s", "^", "D", "P", "X"]
-            for i, (model, row) in enumerate(cognition.iterrows()):
+            end_labels = []
+            for model, row in cognition.iterrows():
+                color = TEAL if "fmri" in str(model).lower() else BLUE
                 detail_ax.plot(
                     x,
                     [row[c1], row[c2]],
-                    marker=markers[i % len(markers)],
-                    color=cognition_colors[i],
+                    color=color,
                     lw=1.8,
-                    label=model,
                 )
+                end_labels.append((float(row[c2]), model, color))
 
             low = float(cognition[[c1, c2]].to_numpy().min())
             high = float(cognition[[c1, c2]].to_numpy().max())
             padding = max((high - low) * 0.25, 0.005)
             detail_ax.set_ylim(max(0.45, low - padding), min(1.0, high + padding))
+
+            for value, model, color in end_labels:
+                detail_ax.text(
+                    1.04,
+                    value,
+                    model,
+                    ha="left",
+                    va="center",
+                    fontsize=7.5,
+                    color=color,
+                    clip_on=False,
+                )
         else:
             detail_ax.text(0.5, 0.5, "No cognition-including models", ha="center", va="center",
                            transform=detail_ax.transAxes)
@@ -579,18 +604,29 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
 
     for ax in (overview_ax, detail_ax):
         ax.axhline(0.5, color=AXIS, lw=1, ls="--")
-        ax.set_xticks([0, 1], ["COBRE -> BrainGluSchi", "BrainGluSchi -> COBRE"])
-        ax.set_xlim(-0.1, 1.1)
+        ax.set_xticks(
+            [0, 1],
+            ["Train COBRE\nTest BrainGluSchi", "Train BrainGluSchi\nTest COBRE"],
+        )
+        ax.set_xlim(-0.1, 1.6 if ax is detail_ax else 1.1)
+        ax.tick_params(axis="x", labelsize=8)
         ax.set_ylabel("Cross-study ROC-AUC")
         ax.grid(axis="y", color=GRID, lw=0.8)
         _style(ax)
 
-    overview_ax.set_ylim(0.45, 1.0)
+    overview_ax.set_ylim(0.47, 0.93)
     overview_ax.set_title("Overview: cognition group mean and range", loc="left")
-    overview_ax.legend(frameon=False, fontsize=7.5, loc="lower left")
+    legend_handles, legend_labels = overview_ax.get_legend_handles_labels()
+    fig.legend(
+        legend_handles,
+        legend_labels,
+        frameon=False,
+        fontsize=7.5,
+        loc="center left",
+        bbox_to_anchor=(0.02, 0.5),
+        borderaxespad=0,
+    )
     detail_ax.set_title("Cognition-including models (zoom)", loc="left")
-    if detail_ax.lines:
-        detail_ax.legend(frameon=False, fontsize=7.5, loc="best")
     fig.suptitle("08. Bidirectional cross-study transfer", x=0.02, ha="left", fontweight="bold")
     fig.savefig(out_dir / "fig08_cross_study_slopegraph.png")
     plt.close(fig)
