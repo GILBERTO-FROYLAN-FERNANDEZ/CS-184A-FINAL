@@ -51,9 +51,10 @@ MODELS = [
     ("configs/fmri_baseline.yaml", "xgb_fmri"),
     ("configs/fmri_bnt.yaml", "lr_fmri_edges"),         # all 19,900 edges
     ("configs/fmri_bnt.yaml", "bnt_fmri"),
-    # Add once data/features/structure.csv exists:
-    # ("configs/structure_baseline.yaml", "lr_structure"),
-    # ("configs/structure_baseline.yaml", "xgb_structure"),
+    ("configs/fusion_cognition_fmri.yaml", "late_fusion_cognition_fmri"),  # cognition + edges
+    ("configs/structure_baseline.yaml", "lr_structure"),  # T1: FastSurfer volumes
+    ("configs/structure_baseline.yaml", "xgb_structure"),
+    ("configs/fusion_all.yaml", "late_fusion_all"),       # cognition + T1 + edges
 ]
 
 # Already trained by src/evaluation/CognitiveFTTransformer.py (3.5 h); copied, not retrained.
