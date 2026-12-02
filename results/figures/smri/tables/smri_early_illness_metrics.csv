@@ -1,0 +1,7 @@
+source,early_key,role,model,model_label,n_early_patients,n_controls,early_sensitivity,early_mean_probability,roc_auc,balanced_accuracy,f1
+fusion_cognition_fmri,cognition_vs_late_fusion_fmri/lr_cognition,baseline_cognition,lr_cognition,LR Cognition (baseline),19,30,0.7894736842105263,0.7097947568371606,0.8719298245614036,0.7780701754385966,0.7317073170731707
+fusion_cognition_fmri,cognition_vs_late_fusion_fmri/late_fusion_cognition_fmri,smri_enriched,late_fusion_cognition_fmri,Late Fusion (Cog + fMRI),19,30,0.6842105263157895,0.6055075782480054,0.8491228070175438,0.7421052631578948,0.6842105263157895
+cognition_structure,cognition_vs_cognition_smri/lr_cognition,baseline_cognition,lr_cognition,LR Cognition (baseline),24,37,0.7083333333333334,0.6887995572300647,0.8817567567567568,0.7730855855855856,0.723404255319149
+cognition_structure,cognition_vs_cognition_smri/lr_cognition_smri,smri_enriched,lr_cognition_smri,LR Cognition + sMRI,24,37,0.7916666666666666,0.7113850342912164,0.9099099099099099,0.8417792792792793,0.8085106382978723
+fusion_all,cognition_vs_late_fusion_all/lr_cognition,baseline_cognition,lr_cognition,LR Cognition (baseline),19,29,0.7894736842105263,0.6882793281290588,0.8765880217785844,0.7912885662431942,0.75
+fusion_all,cognition_vs_late_fusion_all/late_fusion_all,smri_enriched,late_fusion_all,Late Fusion All (Cog + sMRI + fMRI),19,29,0.7894736842105263,0.6802004894248166,0.8765880217785844,0.7912885662431942,0.75
