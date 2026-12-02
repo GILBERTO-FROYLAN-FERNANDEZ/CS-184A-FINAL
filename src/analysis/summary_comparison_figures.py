@@ -833,15 +833,20 @@ def fig16_early_bal_acc_f1(df_early: pd.DataFrame, out_dir: Path, csv_dir: Path)
 def fig17_early_sample_context(df_early: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
     sub = df_early.drop_duplicates(subset=["source", "n_early_patients", "n_controls"]).copy()
     sub.to_csv(csv_dir / "fig17_early_sample_context.csv", index=False)
-    fig, ax = plt.subplots(figsize=(7.4, 4.0))
-    x = np.arange(len(sub))
-    ax.bar(x - 0.16, sub["n_early_patients"], width=0.32, color=ORANGE, label="Early Sz patients")
-    ax.bar(x + 0.16, sub["n_controls"], width=0.32, color=BLUE, label="Reference controls")
-    ax.set_xticks(x, sub["source"])
-    ax.set_ylabel("Participants (n)")
+    fig, ax = plt.subplots(figsize=(7.4, 4.4))
+    y = np.arange(len(sub))
+    ax.barh(y - 0.16, sub["n_early_patients"], height=0.32, color=ORANGE, label="Early Sz patients")
+    ax.barh(y + 0.16, sub["n_controls"], height=0.32, color=BLUE, label="Reference controls")
+    ax.set_yticks(y, sub["source"])
+    ax.set_xlabel("Participants (n)")
     ax.set_title("17. Early-illness vs control subgroup counts by summary", loc="left")
-    ax.legend(frameon=False)
-    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.legend(
+        frameon=False,
+        loc="upper left",
+        bbox_to_anchor=(1.02, 1.0),
+        borderaxespad=0,
+    )
+    ax.grid(axis="x", color=GRID, lw=0.8)
     _style(ax)
     fig.savefig(out_dir / "fig17_early_sample_context.png")
     plt.close(fig)
@@ -1074,7 +1079,7 @@ def fig27_delta_auc_volcano(df_models: pd.DataFrame, out_dir: Path, csv_dir: Pat
         ax.text(
             r["paired_delta_auc"] + 0.004,
             r["neg_log10_p"],
-            f"{r['comparison']} [{r['source']}] ({'confirmatory' if r['confirmatory'] else 'exploratory'})",
+            f"{r['comparison']} [{r['source']}]",
             fontsize=7.5,
             va="center",
         )
@@ -1114,7 +1119,7 @@ def fig29_modality_robustness_matrix(df_models: pd.DataFrame, df_cross: pd.DataF
         "Overall Held-Out": m_overall,
         "Cross-Study Mean": m_cross,
         "Early Sz vs Ctrl": m_early,
-    }).dropna(how="all")
+    }).dropna(how="all").sort_values("Overall Held-Out", ascending=False, na_position="last")
     mat.to_csv(csv_dir / "fig29_modality_robustness_matrix.csv")
     fig, ax = plt.subplots(figsize=(7.6, 4.8))
     im = ax.imshow(mat.to_numpy(), cmap="Blues", vmin=0.4, vmax=0.95, aspect="auto")
