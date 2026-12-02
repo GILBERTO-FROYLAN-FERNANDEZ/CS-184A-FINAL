@@ -725,14 +725,33 @@ def fig12_tuning_budget_vs_transfer(df_cross: pd.DataFrame, out_dir: Path, csv_d
 
 def fig13_cross_study_ci_strip(df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
     sub = df_cross.drop_duplicates(subset=["model", "direction"]).copy()
-    sub["label_row"] = sub["model"] + " | " + sub["direction"].astype(str).str.replace("_to_", "->")
+    sub["label_row"] = sub["model"]
     sub = sub.sort_values("roc_auc")
     sub.to_csv(csv_dir / "fig13_cross_study_ci_strip.csv", index=False)
     fig, ax = plt.subplots(figsize=(8.6, 5.6))
     y = np.arange(len(sub))
+    direction_colors = {
+        "COBRE_to_BrainGluSchi": BLUE,
+        "BrainGluSchi_to_COBRE": ORANGE,
+    }
+    direction_labels = {
+        "COBRE_to_BrainGluSchi": "COBRE -> BrainGluSchi",
+        "BrainGluSchi_to_COBRE": "BrainGluSchi -> COBRE",
+    }
+    seen_directions: set[str] = set()
     for yi, (_, r) in enumerate(sub.iterrows()):
-        ax.plot([r["auc_ci_low"], r["auc_ci_high"]], [yi, yi], color=BLUE, lw=1.8)
-        ax.scatter(r["roc_auc"], yi, color=ORANGE, s=45, zorder=3)
+        direction = str(r["direction"])
+        color = direction_colors.get(direction, AXIS)
+        label = direction_labels.get(direction, direction) if direction not in seen_directions else None
+        ax.plot(
+            [r["auc_ci_low"], r["auc_ci_high"]],
+            [yi, yi],
+            color=color,
+            lw=1.8,
+            label=label,
+        )
+        ax.scatter(r["roc_auc"], yi, color=color, s=45, zorder=3)
+        seen_directions.add(direction)
         ax.text(r["auc_ci_high"] + 0.01, yi, f"{r['roc_auc']:.2f} (n={int(r['n_test'])})", va="center", fontsize=7.5)
     ax.axvline(0.5, color=AXIS, lw=1, ls="--")
     ax.set_yticks(y, sub["label_row"])
@@ -740,6 +759,12 @@ def fig13_cross_study_ci_strip(df_cross: pd.DataFrame, out_dir: Path, csv_dir: P
     ax.set_xlabel("Cross-study ROC-AUC (95% CI & test n)")
     ax.set_title("13. Cross-study transfer intervals across test cohort sizes", loc="left")
     ax.grid(axis="x", color=GRID, lw=0.8)
+    ax.legend(
+        frameon=False,
+        loc="upper left",
+        bbox_to_anchor=(1.02, 1.0),
+        borderaxespad=0,
+    )
     _style(ax)
     fig.savefig(out_dir / "fig13_cross_study_ci_strip.png")
     plt.close(fig)
