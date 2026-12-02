@@ -442,6 +442,11 @@ def fig05_complexity_vs_auc(df_models: pd.DataFrame, out_dir: Path, csv_dir: Pat
     sub["complexity_rank"] = sub["model"].map(complexity_map).fillna(3.0)
     sub.to_csv(csv_dir / "fig05_complexity_vs_auc.csv", index=False)
     fig, ax = plt.subplots(figsize=(7.8, 4.4))
+    label_offsets = {
+        "lr_cognition": (0.08, 0.08),
+        "lr_cognition_fmri": (0.25, 0.02),
+        "late_fusion_cognition_fmri": (0.08, -0.05),
+    }
     for _, r in sub.iterrows():
         col = BLUE if "lr" in str(r["model"]) else (GREEN if "xgb" in str(r["model"]) else ORANGE)
         ax.errorbar(
@@ -449,13 +454,25 @@ def fig05_complexity_vs_auc(df_models: pd.DataFrame, out_dir: Path, csv_dir: Pat
             yerr=[[max(0.0, r["roc_auc"] - r["auc_ci_low"])], [max(0.0, r["auc_ci_high"] - r["roc_auc"])]],
             fmt="o", color=col, capsize=3, markersize=7
         )
-        ax.text(
-            r["complexity_rank"] + 0.08,
-            r["roc_auc"],
-            r["model"],
-            fontsize=8,
-            va="center",
-        )
+        offset = label_offsets.get(str(r["model"]))
+        if offset:
+            ax.annotate(
+                r["model"],
+                xy=(r["complexity_rank"], r["roc_auc"]),
+                xytext=(r["complexity_rank"] + offset[0], r["roc_auc"] + offset[1]),
+                textcoords="data",
+                fontsize=8,
+                va="center",
+                arrowprops=dict(arrowstyle="-", color=col, lw=0.8, shrinkA=2, shrinkB=4),
+            )
+        else:
+            ax.text(
+                r["complexity_rank"] + 0.08,
+                r["roc_auc"],
+                r["model"],
+                fontsize=8,
+                va="center",
+            )
     ax.axhline(0.5, color=AXIS, lw=1, ls="--")
     ax.set_xlim(0.5, 6.6)
     ax.set_ylim(0.42, 1.0)
@@ -485,7 +502,7 @@ def fig06_paired_delta_auc(df_models: pd.DataFrame, out_dir: Path, csv_dir: Path
         confirmatory = "confirmatory" if r["confirmatory"] else "exploratory"
         ax.text(d + offset, yi, f"{d:+.3f} (p={p:.4f}, {confirmatory})", va="center", ha=ha, fontsize=8.2)
     ax.set_yticks(y, [f"{r['comparison']} [{r['source']}]" for _, r in paired_df.iterrows()])
-    ax.set_xlim(-0.22, 0.12)
+    ax.set_xlim(-0.27, 0.12)
     ax.set_xlabel("Paired Delta ROC-AUC (second - first model)")
     ax.set_title("06. Paired model differences (Delta AUC and p-values)", loc="left")
     ax.grid(axis="x", color=GRID, lw=0.8)
@@ -657,27 +674,133 @@ def fig09_cross_vs_pooled_auc(df_models: pd.DataFrame, df_cross: pd.DataFrame, o
 def fig10_cross_study_f1_vs_auc(df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
     sub = df_cross.drop_duplicates(subset=["model", "direction"])
     sub.to_csv(csv_dir / "fig10_cross_study_f1_vs_auc.csv", index=False)
-    fig, ax = plt.subplots(figsize=(7.6, 4.6))
-    for direction, grp in sub.groupby("direction"):
-        marker = "o" if "COBRE_to" in str(direction) else "^"
-        for _, r in grp.iterrows():
-            col = BLUE if "cognition" in str(r["model"]) else ORANGE
-            ax.scatter(r["roc_auc"], r["f1"], marker=marker, color=col, s=60, alpha=0.85)
-            ax.text(
-                r["roc_auc"] + 0.008,
-                r["f1"],
-                f"{r['model']} ({str(direction)[:5]})",
+    fig, (overview_ax, cobre_ax, brain_ax) = plt.subplots(
+        1,
+        3,
+        figsize=(15.5, 5.2),
+        gridspec_kw={"width_ratios": [1.05, 1.0, 1.0], "wspace": 0.38},
+    )
+    cognition_mask = sub["model"].astype(str).str.contains("cognition", case=False)
+    model_labels = {
+        "ft_cognition": "FT",
+        "lr_cognition": "LR",
+        "xgb_cognition": "XGBoost",
+        "lr_cognition_fmri": "Joint LR",
+        "late_fusion_cognition_fmri": "Late fusion",
+    }
+    fmri_labels = {
+        "bnt_fmri": "BNT",
+        "lr_fmri": "LR fMRI",
+        "xgb_fmri": "XGB fMRI",
+        "lr_fmri_edges": "LR edges",
+    }
+    directions = (
+        ("COBRE_to_BrainGluSchi", cobre_ax, "Train COBRE -> BrainGluSchi"),
+        ("BrainGluSchi_to_COBRE", brain_ax, "Train BrainGluSchi -> COBRE"),
+    )
+
+    for _, row in sub.iterrows():
+        model = str(row["model"])
+        direction = str(row["direction"])
+        is_cognition = "cognition" in model.lower()
+        color = TEAL if is_cognition and "fmri" in model.lower() else (
+            BLUE if is_cognition else ORANGE
+        )
+        marker = "o" if direction == "COBRE_to_BrainGluSchi" else "^"
+        overview_ax.scatter(
+            row["roc_auc"], row["f1"], marker=marker, color=color, s=60, alpha=0.85
+        )
+        if not is_cognition:
+            overview_ax.text(
+                row["roc_auc"] + 0.008,
+                row["f1"],
+                fmri_labels.get(model, model),
                 fontsize=7.2,
                 va="center",
             )
-    ax.plot([0.45, 0.95], [0.45, 0.95], color=AXIS, lw=1, ls=":")
-    ax.set_xlim(0.45, 0.98)
-    ax.set_ylim(0.25, 0.92)
-    ax.set_xlabel("Cross-study ROC-AUC")
-    ax.set_ylabel("Cross-study F1")
-    ax.set_title("10. Cross-study ranking (ROC-AUC) vs thresholded F1", loc="left")
-    ax.grid(color=GRID, lw=0.8)
-    _style(ax)
+
+    overview_ax.plot([0.45, 0.95], [0.45, 0.95], color=AXIS, lw=1, ls=":")
+    overview_ax.set_xlim(0.45, 0.98)
+    overview_ax.set_ylim(0.25, 0.92)
+    overview_ax.set_xlabel("Cross-study ROC-AUC")
+    overview_ax.set_ylabel("Cross-study F1")
+    overview_ax.set_title("All models", loc="left")
+    overview_ax.scatter([], [], color=BLUE, marker="o", label="Cognition-only")
+    overview_ax.scatter([], [], color=TEAL, marker="o", label="Cognition + fMRI")
+    overview_ax.scatter([], [], color=ORANGE, marker="o", label="fMRI-only")
+    overview_ax.scatter([], [], color=INK, marker="o", label="Train COBRE")
+    overview_ax.scatter([], [], color=INK, marker="^", label="Train BrainGluSchi")
+    overview_ax.legend(frameon=False, fontsize=7.2, loc="upper left", ncol=2)
+    overview_ax.grid(color=GRID, lw=0.8)
+    _style(overview_ax)
+
+    for direction, ax, title in directions:
+        group = sub.loc[
+            sub["direction"].eq(direction) & cognition_mask
+        ].copy()
+        points = []
+        for _, row in group.iterrows():
+            model = str(row["model"])
+            color = TEAL if "fmri" in model.lower() else BLUE
+            ax.scatter(row["roc_auc"], row["f1"], color=color, s=60, zorder=3)
+            points.append((
+                float(row["roc_auc"]),
+                float(row["f1"]),
+                model_labels.get(model, model),
+                color,
+            ))
+
+        points.sort(key=lambda point: point[1])
+        label_gap = 0.018
+        placed = []
+        for auc, f1, label, color in points:
+            label_y = f1 if not placed else max(f1, placed[-1][2] + label_gap)
+            placed.append((auc, f1, label_y, label, color))
+
+        if placed:
+            max_label_y = max(point[1] for point in points) + 0.025
+            overflow = placed[-1][2] - max_label_y
+            if overflow > 0:
+                placed = [
+                    (auc, f1, label_y - overflow, label, color)
+                    for auc, f1, label_y, label, color in placed
+                ]
+            label_x = max(point[0] for point in points) + 0.008
+            for auc, f1, label_y, label, color in placed:
+                ax.plot(
+                    [auc, label_x - 0.002],
+                    [f1, label_y],
+                    color=color,
+                    lw=0.7,
+                    alpha=0.75,
+                )
+                ax.text(
+                    label_x,
+                    label_y,
+                    label,
+                    color=color,
+                    fontsize=8,
+                    va="center",
+                )
+            min_auc = min(point[0] for point in points)
+            max_auc = max(point[0] for point in points)
+            min_f1 = min(min(point[1] for point in points), min(point[2] for point in placed))
+            max_f1 = max(max(point[1] for point in points), max(point[2] for point in placed))
+            ax.set_xlim(min_auc - 0.015, max_auc + 0.105)
+            ax.set_ylim(min_f1 - 0.025, max_f1 + 0.025)
+        ax.set_xlabel("Cross-study ROC-AUC")
+        ax.set_ylabel("Cross-study F1")
+        ax.set_title(title, loc="left")
+        ax.grid(color=GRID, lw=0.8)
+        _style(ax)
+
+    fig.suptitle(
+        "10. Cross-study ranking (ROC-AUC) vs thresholded F1",
+        x=0.02,
+        ha="left",
+        fontweight="bold",
+    )
+    fig.subplots_adjust(left=0.055, right=0.99, bottom=0.12, top=0.84, wspace=0.38)
     fig.savefig(out_dir / "fig10_cross_study_f1_vs_auc.png")
     plt.close(fig)
 
