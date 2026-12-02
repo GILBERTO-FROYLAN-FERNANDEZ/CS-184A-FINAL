@@ -93,6 +93,30 @@ def _style(ax: plt.Axes) -> None:
     ax.tick_params(length=0)
 
 
+def _pretty_model_name(name: str) -> str:
+    mapping = {
+        "lr_cognition": "Cognition (LR)",
+        "xgb_cognition": "Cognition (XGBoost)",
+        "ft_cognition": "Cognition (fine-tuned)",
+        "lr_structure": "T1 (LR)",
+        "xgb_structure": "T1 (XGBoost)",
+        "lr_smri": "T1 (LR)",
+        "xgb_smri": "T1 (XGBoost)",
+        "lr_cognition_smri": "Cognition + T1 (LR)",
+        "lr_fmri": "fMRI (LR)",
+        "xgb_fmri": "fMRI (XGBoost)",
+        "lr_fmri_edges": "fMRI connectivity edges (LR)",
+        "bnt_fmri": "fMRI connectivity (BNT)",
+        "lr_cognition_fmri": "Cognition + fMRI (LR)",
+        "late_fusion_cognition_fmri": "Cognition + fMRI (late fusion)",
+        "late_fusion_all": "Cognition + T1 + fMRI (late fusion)",
+        "total_fusion": "Cognition + T1 + fMRI (fusion)",
+        "total_fusion_cognition_fmri_smri": "Cognition + T1 + fMRI (fusion)",
+        "late_fusion_total": "Cognition + T1 + fMRI (late fusion)",
+    }
+    return mapping.get(str(name), str(name).replace("_", " "))
+
+
 def _modality_color(model_name: str) -> str:
     m = str(model_name).lower()
     if "total_fusion" in m or ("smri" in m and ("fusion" in m or "cognition" in m or "fmri" in m)):
@@ -106,6 +130,27 @@ def _modality_color(model_name: str) -> str:
     if "cognition_fmri" in m:
         return GREEN
     return ORANGE
+
+
+def _figure01_modality_color(model_name: str) -> str:
+    m = str(model_name).lower()
+    modalities = {
+        "cognition": "cognition" in m,
+        "t1": "smri" in m or "structure" in m,
+        "fmri": "fmri" in m,
+    }
+
+    if "fusion" in m or "total" in m:
+        return PURPLE
+    if sum(modalities.values()) > 1:
+        return PURPLE
+    if modalities["cognition"]:
+        return GREEN
+    if modalities["t1"]:
+        return TEAL
+    if modalities["fmri"]:
+        return ORANGE
+    return INK_2
 
 
 def _discover_summary_paths(repo_root: Path) -> list[Path]:
@@ -362,11 +407,12 @@ def fig01_all_models_auc_forest(df_models: pd.DataFrame, out_dir: Path, csv_dir:
     fig, ax = plt.subplots(figsize=(8.4, 5.2))
     y = np.arange(len(sub))
     labels = [
-        f"{r['model']} (n={int(r['n_cohort'])})" if pd.notna(r["n_cohort"]) else str(r["model"])
+        f"{_pretty_model_name(r['model'])} (n={int(r['n_cohort'])})"
+        if pd.notna(r["n_cohort"]) else _pretty_model_name(r["model"])
         for _, r in sub.iterrows()
     ]
     for yi, (_, r) in enumerate(sub.iterrows()):
-        col = _modality_color(str(r["model"]))
+        col = _figure01_modality_color(str(r["model"]))
         ax.plot([r["auc_ci_low"], r["auc_ci_high"]], [yi, yi], color=col, lw=2)
         ax.scatter(r["roc_auc"], yi, color=col, s=60, edgecolor="white", zorder=3)
         high_val = r["auc_ci_high"] if pd.notna(r["auc_ci_high"]) else r["roc_auc"]
@@ -604,9 +650,9 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
         1,
         2,
         figsize=(11.8, 5.2),
-        gridspec_kw={"width_ratios": [1.0, 1.2], "wspace": 0.42},
+        gridspec_kw={"width_ratios": [1.0, 1.2], "wspace": 0.72},
     )
-    fig.subplots_adjust(left=0.2)
+    fig.subplots_adjust(left=0.30, right=0.98, bottom=0.12, top=0.84)
     if c1 in piv.columns and c2 in piv.columns:
         model_names = piv.index.to_series().astype(str)
         late_fusion_all = model_names.str.contains(
@@ -621,15 +667,10 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
 
         other_end_labels = []
         for model, row in other_models.iterrows():
-            model_lower = str(model).lower()
-            col = (
-                PURPLE
-                if "late_fusion_all" in model_lower
-                else (TEAL if "smri" in model_lower else ORANGE)
-            )
+            col = _figure01_modality_color(str(model))
             overview_ax.plot(
                 x, [row[c1], row[c2]], marker="o", color=col, alpha=0.8, lw=1.8,
-                label=model,
+                label=_pretty_model_name(model),
             )
             other_end_labels.append((float(row[c2]), model))
 
@@ -644,7 +685,8 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
 
         for _, model, label_y in placed_labels:
             overview_ax.text(
-                1.04, label_y, model, ha="left", va="center", fontsize=7.5
+                1.04, label_y, _pretty_model_name(model),
+                ha="left", va="center", fontsize=7.5
             )
 
         if not cognition.empty:
@@ -662,8 +704,7 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
 
             end_labels = []
             for model, row in cognition.iterrows():
-                m_low = str(model).lower()
-                color = PURPLE if "total" in m_low else (TEAL if "fmri" in m_low or "smri" in m_low else BLUE)
+                color = _figure01_modality_color(str(model))
                 detail_ax.plot(
                     x,
                     [row[c1], row[c2]],
@@ -681,7 +722,7 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
                 detail_ax.text(
                     1.04,
                     value,
-                    model,
+                    _pretty_model_name(model),
                     ha="left",
                     va="center",
                     fontsize=7.5,
@@ -699,7 +740,7 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
             [0, 1],
             ["Train COBRE\nTest BrainGluSchi", "Train BrainGluSchi\nTest COBRE"],
         )
-        ax.set_xlim(-0.1, 1.65 if ax is detail_ax else 1.1)
+        ax.set_xlim(-0.1, 1.75 if ax is detail_ax else 1.2)
         ax.tick_params(axis="x", labelsize=8)
         ax.set_ylabel("Cross-study ROC-AUC")
         ax.grid(axis="y", color=GRID, lw=0.8)
@@ -718,7 +759,7 @@ def fig08_cross_study_slopegraph(df_cross: pd.DataFrame, out_dir: Path, csv_dir:
         borderaxespad=0,
     )
     detail_ax.set_title("Cognition & fusion models (zoom)", loc="left")
-    fig.suptitle("08. Bidirectional cross-study transfer", x=0.02, ha="left", fontweight="bold")
+    fig.suptitle("08. Bidirectional cross-study transfer", x=0.30, ha="left", fontweight="bold")
     fig.savefig(out_dir / "fig08_cross_study_slopegraph.png")
     plt.close(fig)
 
@@ -734,7 +775,7 @@ def fig09_cross_vs_pooled_auc(df_models: pd.DataFrame, df_cross: pd.DataFrame, o
     ax.scatter(merged["cross_study_mean_auc"], y, color=ORANGE, s=60, label="Mean Cross-Study ROC-AUC")
     for yi, (_, r) in enumerate(merged.iterrows()):
         ax.plot([r["cross_study_mean_auc"], r["pooled_auc"]], [yi, yi], color=INK_2, lw=1.4)
-    ax.set_yticks(y, merged["model"])
+    ax.set_yticks(y, [_pretty_model_name(model) for model in merged["model"]])
     ax.set_xlim(0.45, 1.0)
     ax.set_xlabel("ROC-AUC")
     ax.set_title("09. Pooled held-out ROC-AUC vs mean cross-study transfer", loc="left")
@@ -934,7 +975,7 @@ def fig12_tuning_budget_vs_transfer(df_cross: pd.DataFrame, out_dir: Path, csv_d
 
 def fig13_cross_study_ci_strip(df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
     sub = df_cross.drop_duplicates(subset=["model", "direction"]).copy()
-    sub["label_row"] = sub["model"]
+    sub["label_row"] = sub["model"].map(_pretty_model_name)
     sub = sub.sort_values("roc_auc")
     sub.to_csv(csv_dir / "fig13_cross_study_ci_strip.csv", index=False)
     fig, ax = plt.subplots(figsize=(8.6, 5.6))
@@ -967,6 +1008,9 @@ def fig13_cross_study_ci_strip(df_cross: pd.DataFrame, out_dir: Path, csv_dir: P
         ax.text(ci_high + 0.01, yi, f"{r['roc_auc']:.2f} ({n_txt})", va="center", fontsize=7.5)
     ax.axvline(0.5, color=AXIS, lw=1, ls="--")
     ax.set_yticks(y, sub["label_row"])
+    for tick_label, model_name in zip(ax.get_yticklabels(), sub["model"]):
+        tick_label.set_color(_figure01_modality_color(str(model_name)))
+        tick_label.set_fontweight("bold")
     ax.set_xlim(0.35, 1.08)
     ax.set_xlabel("Cross-study ROC-AUC (95% CI & test n)")
     ax.set_title("13. Cross-study transfer intervals across test cohort sizes", loc="left")

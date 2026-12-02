@@ -85,12 +85,27 @@ def _model_keys(comp_data: dict) -> tuple[str, str]:
 
 def _pretty_model(name: str) -> str:
     mapping = {
-        "lr_cognition": "LR Cognition (baseline)",
-        "lr_cognition_smri": "LR Cognition + sMRI",
-        "late_fusion_cognition_fmri": "Late Fusion (Cog + fMRI)",
-        "late_fusion_all": "Late Fusion All (Cog + sMRI + fMRI)",
+        "lr_cognition": "Cognition (LR)",
+        "lr_cognition_smri": "Cognition + T1 (LR)",
+        "late_fusion_cognition_fmri": "Cognition + fMRI (late fusion)",
+        "late_fusion_all": "Cognition + T1 + fMRI (late fusion)",
     }
     return mapping.get(name, name)
+
+
+def _figure01_model_color(name: str) -> str:
+    name = str(name).lower()
+    if "cognition" not in name and "smri" not in name and "structure" not in name and "fmri" not in name:
+        return INK_2
+    if "fusion" in name or ("cognition" in name and ("smri" in name or "t1" in name or "fmri" in name)):
+        return PURPLE
+    if "fmri" in name:
+        return ORANGE
+    if "smri" in name or "t1" in name or "structure" in name:
+        return TEAL
+    if "cognition" in name:
+        return BLUE
+    return INK_2
 
 
 def _pretty_source(source: str) -> str:
@@ -214,7 +229,7 @@ def fig01_smri_heldout_auc_forest(df_h: pd.DataFrame) -> None:
     for yi, (src, role) in zip(y, order):
         row = df_h[(df_h["source"] == src) & (df_h["role"] == role)].iloc[0]
         is_smri = role == "smri_enriched"
-        color = BLUE if is_smri else "#8fbcf0"
+        color = _figure01_model_color(row["model"])
         ax.plot([row["roc_auc_ci_low"], row["roc_auc_ci_high"]], [yi, yi],
                 color=color, lw=2.2, solid_capstyle="round")
         ax.scatter(row["roc_auc"], yi, s=75, color=color, edgecolor="white",
