@@ -24,7 +24,7 @@ Includes:
 - Cross-Study Generalization & Transfer (Figures 8-13): Bidirectional
   cross-study slopegraph (COBRE_to_BrainGluSchi vs. BrainGluSchi_to_COBRE),
   pooled vs. cross-study AUC comparison, cross-study F1 vs. ROC-AUC,
-  training cohort asymmetry, inner tuning budget vs. transfer performance,
+  training cohort asymmetry, directional cross-study ROC-AUC differences,
   and cross-study CI strips across test sample sizes.
 - Early-Illness Subgroup Analysis (Figures 14-17): Early-illness ROC-AUC vs.
   overall cohort AUC, early sensitivity vs. mean predicted probability, early
@@ -1072,42 +1072,93 @@ def fig10_cross_study_f1_vs_auc(df_cross: pd.DataFrame, out_dir: Path, csv_dir: 
 
 
 def fig11_train_asymmetry_impact(df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
-    sub = df_cross.copy()
-    sub["train_cohort"] = np.where(sub["direction"].astype(str).str.startswith("COBRE"), "Larger train (COBRE)", "Smaller train (BrainGluSchi)")
-    grp = sub.groupby(["train_cohort", "model"], as_index=False)["roc_auc"].mean()
+    direction_labels = {
+        "BrainGluSchi_to_COBRE": "BrainGluSchi -> COBRE",
+        "COBRE_to_BrainGluSchi": "COBRE -> BrainGluSchi",
+    }
+    sub = df_cross.loc[
+        df_cross["direction"].isin(direction_labels),
+        ["model", "direction", "roc_auc"],
+    ]
+    grp = sub.groupby(["model", "direction"], as_index=False)["roc_auc"].mean()
     grp.to_csv(csv_dir / "fig11_train_asymmetry_impact.csv", index=False)
-    piv = grp.pivot(index="model", columns="train_cohort", values="roc_auc").dropna()
+    piv = grp.pivot(index="model", columns="direction", values="roc_auc").dropna(
+        subset=list(direction_labels)
+    )
     fig, ax = plt.subplots(figsize=(7.8, 4.4))
     y = np.arange(len(piv))
-    if "Larger train (COBRE)" in piv.columns and "Smaller train (BrainGluSchi)" in piv.columns:
-        ax.barh(y - 0.16, piv["Larger train (COBRE)"], height=0.32, color=BLUE, label="Train on COBRE")
-        ax.barh(y + 0.16, piv["Smaller train (BrainGluSchi)"], height=0.32, color=PURPLE, label="Train on BrainGluSchi")
-    ax.axvline(0.5, color=AXIS, lw=1, ls="--")
+    chance_auc = 0.5
+    ax.barh(
+        y,
+        chance_auc - piv["BrainGluSchi_to_COBRE"],
+        left=chance_auc,
+        height=0.36,
+        color=PURPLE,
+        label=direction_labels["BrainGluSchi_to_COBRE"],
+    )
+    ax.barh(
+        y,
+        piv["COBRE_to_BrainGluSchi"] - chance_auc,
+        left=chance_auc,
+        height=0.36,
+        color=BLUE,
+        label=direction_labels["COBRE_to_BrainGluSchi"],
+    )
+    ax.axvline(chance_auc, color=AXIS, lw=1, ls="--")
     ax.set_yticks(y, [_pretty_model_name(model) for model in piv.index])
     _color_model_ticklabels(ax, piv.index)
-    ax.set_xlim(0.45, 1.0)
-    ax.set_xlabel("Transfer ROC-AUC")
-    ax.set_title("11. Training cohort size asymmetry on cross-study transfer", loc="left")
-    ax.legend(frameon=False, loc="lower right")
+    ticks = np.linspace(0, 1, 9)
+    tick_labels = [
+        f"{(1 - tick) if tick < chance_auc else tick:.3f}".rstrip("0").rstrip(".")
+        for tick in ticks
+    ]
+    ax.set_xticks(ticks, tick_labels)
+    ax.set_xlim(0, 1)
+    ax.set_xlabel("Cross-study ROC-AUC")
+    ax.set_title("11. Cross-study ROC-AUC by transfer direction", loc="left")
+    ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.02, 0.5))
     ax.grid(axis="x", color=GRID, lw=0.8)
     _style(ax)
+    fig.subplots_adjust(right=0.70)
     fig.savefig(out_dir / "fig11_train_asymmetry_impact.png")
     plt.close(fig)
 
 
 def fig12_tuning_budget_vs_transfer(df_cross: pd.DataFrame, out_dir: Path, csv_dir: Path) -> None:
-    sub = df_cross.drop_duplicates(subset=["model", "direction", "inner_folds", "n_trials"]).dropna(subset=["n_trials"]).copy()
-    sub["budget_label"] = sub.apply(lambda r: f"folds={int(r['inner_folds'])}, trials={int(r['n_trials'])}", axis=1)
-    sub.to_csv(csv_dir / "fig12_tuning_budget_vs_transfer.csv", index=False)
-    fig, ax = plt.subplots(figsize=(7.6, 4.4))
-    for b_lbl, grp in sub.groupby("budget_label"):
-        ax.scatter(grp["n_trials"], grp["roc_auc"], s=65, label=b_lbl, alpha=0.85)
-    ax.axhline(0.5, color=AXIS, lw=1, ls="--")
-    ax.set_xlabel("Inner tuning trials (n_trials)")
-    ax.set_ylabel("Cross-study ROC-AUC")
-    ax.set_title("12. Inner hyperparameter tuning budget vs cross-study AUC", loc="left")
-    ax.legend(frameon=False)
-    ax.grid(color=GRID, lw=0.8)
+    directions = ("BrainGluSchi_to_COBRE", "COBRE_to_BrainGluSchi")
+    sub = df_cross.loc[
+        df_cross["direction"].isin(directions),
+        ["model", "direction", "roc_auc"],
+    ]
+    grouped = sub.groupby(["model", "direction"], as_index=False)["roc_auc"].mean()
+    pivoted = grouped.pivot(index="model", columns="direction", values="roc_auc")
+    comparison = pivoted.dropna(subset=list(directions)).rename(
+        columns={
+            "BrainGluSchi_to_COBRE": "braingluschi_to_cobre_roc_auc",
+            "COBRE_to_BrainGluSchi": "cobre_to_braingluschi_roc_auc",
+        }
+    )
+    comparison["delta_roc_auc"] = (
+        comparison["cobre_to_braingluschi_roc_auc"]
+        - comparison["braingluschi_to_cobre_roc_auc"]
+    )
+    comparison = comparison.sort_values("delta_roc_auc")
+    comparison.to_csv(csv_dir / "fig12_tuning_budget_vs_transfer.csv", index_label="model")
+
+    fig, ax = plt.subplots(figsize=(8.2, 5.0))
+    y = np.arange(len(comparison))
+    delta = comparison["delta_roc_auc"]
+    colors = [BLUE if value >= 0 else ORANGE for value in delta]
+    ax.barh(y, delta, color=colors)
+    ax.axvline(0, color=AXIS, lw=1, ls="--")
+    ax.set_yticks(y, [_pretty_model_name(model) for model in comparison.index])
+    _color_model_ticklabels(ax, comparison.index)
+    ax.set_xlabel(
+        "Delta ROC-AUC (COBRE -> BrainGluSchi minus BrainGluSchi -> COBRE)"
+    )
+    ax.set_ylabel("Model")
+    ax.set_title("12. Cross-study ROC-AUC difference by model", loc="left")
+    ax.grid(axis="x", color=GRID, lw=0.8)
     _style(ax)
     fig.savefig(out_dir / "fig12_tuning_budget_vs_transfer.png")
     plt.close(fig)
