@@ -44,6 +44,7 @@ CS-184A-FINAL/
 │   ├── cognition_baseline.yaml   # cognition-only run (works before MRI features exist)
 │   ├── fmri_baseline.yaml        # resting-fMRI-only run (28 network-connectivity features)
 │   ├── fmri_edges.yaml           # resting-fMRI-only run (all 19,900 edges; slow, uses n_jobs)
+│   ├── fmri_bnt.yaml             # resting-fMRI-only comparing BNT vs Logistic Regression (all 19,900 edges)
 │   ├── cognition_fmri.yaml       # cognition vs cognition + fMRI (the fMRI project question)
 │   ├── cognition_ft.yaml         # FT-Transformer on cognition (CognitiveFTTransformer.py)
 │   ├── structure_baseline.yaml   # T1-only run (FastSurfer volumes + thickness), LR vs XGBoost
@@ -62,6 +63,12 @@ CS-184A-FINAL/
 │   ├── evaluation/
 │   │   ├── evaluation.py         # nested CV, bootstrap, permutation tests, cross-study, confounds
 │   │   └── CognitiveFTTransformer.py  # FT-Transformer evaluation on cognition (cognition_ft.yaml)
+│   ├── analysis/
+│   │   ├── bnt_figures.py                 # Brain Network Transformer performance, cross-study transfer, and diagnostics
+│   │   ├── cognitive_figures.py           # cognition model comparisons, feature importance, and subgroup performance
+│   │   ├── fmri_figures.py                # resting-state fMRI model performance, connectivity, and head motion
+│   │   ├── smri_figures.py                # effect of adding T1 MRI on held-out, cross-study, and early-illness performance
+│   │   └── summary_comparison_figures.py  # overall model comparisons, cross-study transfer, and robustness checks
 │   └── models/
 │       ├── model.py              # per-type model initializers
 │       ├── brain_network_transformer.py  # BNT for connectivity (registered in evaluation.py)
